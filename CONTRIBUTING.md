@@ -47,9 +47,17 @@ The publish workflow verifies that the release tag matches `package.json`, the
 canonical skill version, and the Skills CLI tagged-source discovery check before
 publishing with npm provenance.
 
-Before publishing, create a granular npm access token with package write access
-and 2FA bypass enabled, then save it as the repository's `NPM_TOKEN` Actions
-secret.
+Publish with npm [trusted publishing](https://docs.npmjs.com/trusted-publishers).
+In the package settings on npmjs.com, add a GitHub Actions trusted publisher for
+the repository `aswinsubhash/flutter-rules` and the workflow `publish.yml`. The
+workflow already requests the required `id-token: write` permission, and npm uses
+trusted publishing before it falls back to a token.
+
+Until the trusted publisher is configured, the workflow needs a granular npm
+access token with package write access and 2FA bypass, saved as the repository's
+`NPM_TOKEN` Actions secret. After the first successful trusted release, delete
+the secret, revoke the token, and disallow token publishing in the package
+settings.
 
 By contributing, you agree that your contribution will be distributed under
 the repository's license.

@@ -127,6 +127,43 @@ test('command runner resolves platform shims and rejects directories', () => {
   }
 });
 
+test('dry run executes read-only commands and only prints the others', () => {
+  const output = [];
+  const runner = createCommandRunner({ dryRun: true, stdout: { write: (message) => output.push(message) } });
+  const script = ['-e', 'process.stdout.write("ran")'];
+  assert.equal(runner.run(process.execPath, script, { quiet: true, readOnly: true }).stdout, 'ran');
+  assert.deepEqual(output, []);
+  assert.equal(runner.run(process.execPath, script).stdout, '');
+  assert.match(output.join(''), /^DRY RUN: /);
+  assert.equal(runner.has('flutter-rules-missing-command'), false);
+});
+
+test('install and doctor reject content that differs from the published package', async () => {
+  const home = tempHome();
+  const errors = [];
+  const canonical = copyCanonical(home);
+  const list = { code: 0, stdout: JSON.stringify([pinnedEntry(`v${packageVersion}`)]), stderr: '' };
+  const options = (responses) => {
+    const result = runOptions(home, fakeRunner({ responses }), [], errors);
+    delete result.env.FLUTTER_RULES_SKILL_SOURCE;
+    return result;
+  };
+  const install = () => runCli(['install'], options([list, { code: 0, stdout: '', stderr: '' }, list]));
+  try {
+    const reference = join(canonical, 'references', 'api.md');
+    const original = readFileSync(reference, 'utf8');
+    writeFileSync(reference, original.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n'));
+    assert.equal(await install(), 0);
+
+    writeFileSync(reference, `${original}- Changed after publishing.\n`);
+    await assert.rejects(install(), /content differs from the published .* package: references\/api\.md/);
+    assert.equal(await runCli(['doctor'], options([list])), 1);
+    assert.match(errors.join('\n'), /content differs from the published .* package: references\/api\.md/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('canonical skill is explicit-only, owned, versioned, and policy-safe', () => {
   const inspection = inspectSkillDirectory(join(repoRoot, 'src', 'flutter-rules'), packageVersion);
   assert.equal(inspection.healthy, true);
@@ -290,7 +327,7 @@ test('source validation compares GitHub repository and ref separately', () => {
     {
       owned: false,
       current: false,
-      source: 'aswinsubhash/flutter-rules',
+      source: 'someone-else/flutter-rules',
       ref: 'v2.0.0',
       local: false,
     },
@@ -594,7 +631,7 @@ test('install still refuses a registration from another repository', async () =>
   const options = runOptions(home, runner);
   options.env.FLUTTER_RULES_SKILL_SOURCE = 'aswinsubhash/flutter-rules#v2.0.0';
   try {
-    await assert.rejects(runCli(['install'], options), /Refusing to overwrite Flutter Rules registered from/);
+    await assert.rejects(runCli(['install'], options), /Refusing to overwrite Flutter Rules registered from someone-else\/flutter-rules#v2\.0\.0/);
     assert.equal(runner.calls.length, 1);
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -910,7 +947,7 @@ test('real pinned Skills CLI lifecycle stays inside an isolated home', { timeout
   try {
     assert.equal(await runCli(['install'], options), 0);
     const canonical = join(home, '.agents', 'skills', 'flutter-rules');
-    assert.equal(inspectSkillDirectory(canonical, packageVersion).healthy, true);
+    assert.deepEqual(inspectSkillDirectory(canonical, packageVersion, join(repoRoot, 'src', 'flutter-rules')).issues, []);
     assert.equal(existsSync(join(canonical, 'schemas', 'review-report.schema.json')), true);
     assert.equal(existsSync(join(canonical, 'scripts', 'render-review-report.mjs')), true);
     assert.equal(existsSync(join(canonical, 'assets', 'review-report.css')), true);

@@ -154,7 +154,7 @@ return Scaffold(
   diagnostics are useful for the current feature.
 - Configure a global `BlocObserver` once at the app root when global state or
   error observation is required. Bloc diagnostics must not log tokens,
-  credentials, or sensitive state fields; the debug-only HTTP logging exception
+  credentials, or sensitive state fields; the debug-only HTTP logging allowance
   in `references/api.md` does not apply to state diagnostics.
 
 ## Testing Cubits and Blocs
