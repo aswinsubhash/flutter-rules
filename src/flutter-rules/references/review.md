@@ -4,7 +4,7 @@ Use this workflow whenever the user asks Flutter Rules to review an implemented 
 
 ## Review boundary
 
-- Treat the review as read-only except for `.flutter-rules/reviews/` artifacts.
+- Treat the review as read-only except for `.flutter-rules/reviews/` artifacts and the temporary worktree described under "Gather evidence".
 - Do not fix findings, add dependencies, reorganize code, or edit project configuration during the review. Fixes between the rounds of a loop follow "Repeated review and fix loops" below.
 - Check whether `.flutter-rules/reviews/` is ignored. If it is not, disclose that the artifacts are untracked and ask before editing `.gitignore`.
 
@@ -25,7 +25,10 @@ Inspect directly changed files and only the affected dependency, public API, rou
 - Read the implementation and acceptance criteria before judging it.
 - Read only Flutter Rules references relevant to the changed and affected surfaces.
 - Run appropriate project validation when available, including `flutter analyze` and focused tests. Record every check as `passed`, `failed`, `blocked`, or `not-run`; never imply an unexecuted check passed.
-- When the reviewed range changes Dart tests, run the policy validator from `references/testing.md` with `--base <baseline>` and record it as a validation.
+- When the reviewed range changes Dart tests, run the policy validator from `references/testing.md` and record it as a validation. The validator reads the files in the checkout where it runs, so match it to the target:
+  - Current worktree: use `--base <baseline>`.
+  - Explicit file list: pass each test with `--file <path>`.
+  - Earlier commit or a branch that is not checked out: create a temporary detached `git worktree` at the target, outside the project, run the validator there with `--base <baseline>`, then remove that worktree. If you cannot create one, record the check as `not-run`.
 - Separate confirmed findings, findings that need verification, passed checks, and unverified areas. Mark findings that predate the feature with `provenance: affected-pre-existing` when the current change materially exposes or affects them.
 - A confirmed finding requires exact project-relative file and line evidence. When its impact depends on a specific entry path or runtime flow, also require acceptance criteria, product evidence, or reproducible runtime evidence. Mark an incomplete concern `needs-verification` instead of asserting it as a defect.
 - A finding that depends on an unsupported or unverified entry path, such as a technically addressable route that is not a product-supported deep link (see `references/navigation.md`), is `needs-verification`, not `confirmed`.

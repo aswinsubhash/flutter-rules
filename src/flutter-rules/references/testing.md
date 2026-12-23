@@ -64,7 +64,7 @@ with these required paths:
 `<layer>` may be a nested path such as `data/repositories` or
 `presentation/bloc`; mirror every directory level.
 
-- Never add a new feature-specific or core-specific test directly under `test/`.
+- Never add a new test for code in a `lib/` subdirectory directly under `test/`.
 - Reserve root-level test files for genuinely app-wide smoke or integration
   behavior.
 - When creating, restoring, or modifying coverage in a flat legacy test, move
@@ -125,8 +125,9 @@ file set outside the normal Git workflow. Fix every violation before completion.
 The message "nothing was validated" is not a pass when the task created or
 modified tests. Run the validator again with `--base` or `--file`.
 
-A genuinely app-wide root test that imports feature or core code requires an
-auditable exception with a concrete reason:
+A genuinely app-wide root test that imports code from a `lib/` subdirectory
+requires an auditable exception with a concrete reason. Importing a file directly
+under `lib/`, such as `main.dart`, does not:
 
 ```dart
 // flutter-rules: allow-root-test -- app-wide smoke flow crosses feature boundaries

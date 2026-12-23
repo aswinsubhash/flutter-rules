@@ -99,18 +99,20 @@ function expectedProductionPath(testPath) {
 }
 
 function expectedTestPath(productionPath) {
-  const match = productionPath.match(/^lib\/(features|core)\/(.+)\.dart$/);
-  return match ? `test/${match[1]}/${match[2]}_test.dart` : null;
+  const match = productionPath.match(/^lib\/(.+)\.dart$/);
+  return match ? `test/${match[1]}_test.dart` : null;
 }
 
-function relevantProductionImports(imports) {
-  return imports.filter((path) => path.startsWith('lib/features/') || path.startsWith('lib/core/'));
+// Files directly under lib/, such as main.dart, are app entry points that root tests may import.
+function mirroredProductionImports(imports) {
+  return imports.filter((path) => /^lib\/.+\//.test(path));
 }
 
 function bestExpectedPath(testPath, imports) {
   const basename = testPath.split('/').at(-1).replace(/_test\.dart$/, '.dart');
   const matching = imports.find((path) => path.endsWith(`/${basename}`));
-  return expectedTestPath(matching ?? imports[0]);
+  const primary = imports.find((path) => /^lib\/(?:features|core)\//.test(path));
+  return expectedTestPath(matching ?? primary ?? imports[0]);
 }
 
 function isTransitionTest(testPath, source, imports) {
@@ -151,11 +153,33 @@ function typedBlocTest(source) {
   return false;
 }
 
-// Matches a manual assertion on a Bloc/Cubit stream, such as
-// expectLater(loginBloc.stream, ...) or expect(LoginCubit(repo).stream, ...).
+// Decides from the declared or assigned type whether an expression is a Bloc or Cubit.
+// The name decides only when the file shows no type, such as for an imported helper.
+function isBlocExpression(source, path, typeArgument, seen = new Set()) {
+  const segments = path.split('.');
+  const typeName = segments.find((segment) => /^_?[A-Z]/.test(segment)) ?? typeArgument?.trim();
+  if (typeName) return /(?:Bloc|Cubit)$/.test(typeName);
+
+  const name = segments.at(-1);
+  if (!seen.has(name)) {
+    seen.add(name);
+    const declared = [...source.matchAll(new RegExp(`\\b(_?[A-Z]\\w*)(?:<[^;=()]*>)?\\??\\s+(?:get\\s+)?${name}\\b`, 'g'))]
+      .map(([, type]) => isBlocExpression(source, type));
+    const assigned = [...source.matchAll(new RegExp(`\\b${name}\\s*=(?![=>])\\s*(?:(?:await|const|new)\\s+)*([\\w.]+)(?:<([^;()]*)>)?`, 'g'))]
+      .map(([, value, valueType]) => isBlocExpression(source, value, valueType, seen));
+    const known = [...declared, ...assigned];
+    if (known.length) return known.some(Boolean);
+  }
+  return /(?:bloc|cubit)$/i.test(name);
+}
+
+// Finds a manual assertion on a Bloc/Cubit stream, such as
+// expectLater(sut.stream, ...) or expect(LoginCubit(repo).stream, ...).
 // Streams of other subjects, such as a fake repository, are not transitions.
 function assertsBlocStream(source) {
-  return /\bexpect(?:Later)?\s*\(\s*[\w.]*(?:bloc|cubit)\w*(?:\([^;]*?\))?\s*\.stream\b/i.test(source);
+  const code = source.replace(/(^|\s)\/\/.*$/gm, '$1');
+  const assertion = /\bexpect(?:Later)?\s*\(\s*([\w.]+)(?:<([^;()]*)>)?(?:\([^;]*?\))?[!?]?\s*\.stream\b/g;
+  return [...code.matchAll(assertion)].some(([, path, typeArgument]) => isBlocExpression(code, path, typeArgument));
 }
 
 function issue(code, file, message, expected) {
@@ -183,7 +207,7 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files, base } 
     if (!existsSync(absolute)) continue;
     const source = readFileSync(absolute, 'utf8');
     const imports = importsFrom(source, file, root, projectName);
-    const productionImports = relevantProductionImports(imports);
+    const productionImports = mirroredProductionImports(imports);
     const rootReason = directive(source, ROOT_EXCEPTION);
     const expectedProduction = expectedProductionPath(file);
     const expectedDirectory = dirname(expectedProduction);
@@ -199,7 +223,7 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files, base } 
       errors.push(issue(
         'TEST_PATH_NOT_MIRRORED',
         file,
-        'Feature and core tests must use the mirrored production path. Root or unrelated test directories are reserved for app-wide behavior.',
+        'Tests must use the mirrored production path. Root or unrelated test directories are reserved for app-wide behavior.',
         bestExpectedPath(file, productionImports),
       ));
     } else if (rootReason) {

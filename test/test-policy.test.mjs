@@ -266,9 +266,20 @@ test('one blocTest does not cover undocumented manual Bloc stream assertions', (
       'await expectLater(bloc.stream, emits(1));',
       'expect(LoginBloc(FakeRepository()).stream, emitsInOrder([1]));',
       'await expectLater(\n    loginCubit.stream.skip(1),\n    emits(1),\n  );',
+      'final sut = LoginCubit(FakeRepository());\n await expectLater(sut.stream, emits(1));',
+      'final sut = LoginCubit.seeded(1);\n await expectLater(sut.stream, emits(1));',
+      'late LoginCubit sut;\n await expectLater(sut.stream, emits(1));',
+      'LoginBloc buildSut() => create();\n final sut = buildSut();\n await expectLater(sut.stream, emits(1));',
+      'final sut = getIt<LoginCubit>();\n await expectLater(sut.stream, emits(1));',
+      'await expectLater(context.read<LoginBloc>().stream, emits(1));',
     ]) assert.deepEqual(codes(source(manual)), ['BLOC_TEST_MANUAL'], manual);
 
-    assert.deepEqual(codes(source('await expectLater(repository.stream, emits(1));')), []);
+    for (const other of [
+      'await expectLater(repository.stream, emits(1));',
+      'await expectLater(mockBlocRepository.stream, emits(1));',
+      'final bloc = FakeBlocRepository();\n await expectLater(bloc.stream, emits(1));',
+      'final sut = SessionService();\n // LoginCubit sut\n await expectLater(sut.stream, emits(1));',
+    ]) assert.deepEqual(codes(source(other)), [], other);
     assert.deepEqual(codes(source('expect(LoginBloc().state, LoginInitial());')), []);
     assert.deepEqual(codes(source(
       'await expectLater(bloc.stream, emits(1));',
@@ -303,6 +314,16 @@ test('every lib directory can be mirrored without a root-test exception', () => 
 
     assert.deepEqual(validate(root, [mirrored, behavior]).errors, []);
     assert.deepEqual(validate(root, [unrelated]).errors.map(({ code }) => code), ['TEST_PATH_NOT_MIRRORED']);
+
+    const routerImport = "import 'package:example_app/app/router/app_router.dart';\n";
+    for (const misplaced of ['test/misc/app_router_test.dart', 'test/app_router_test.dart']) {
+      write(root, misplaced, `${routerImport}void main() {}\n`);
+      const [error, ...others] = validate(root, [misplaced]).errors;
+      assert.deepEqual([error.code, error.expected, others.length], ['TEST_PATH_NOT_MIRRORED', mirrored, 0]);
+    }
+    write(root, 'lib/main.dart', 'void main() {}\n');
+    write(root, 'test/widget_test.dart', "import 'package:example_app/main.dart';\nvoid main() {}\n");
+    assert.deepEqual(validate(root, ['test/widget_test.dart']).errors, []);
   });
 });
 

@@ -221,6 +221,7 @@ test('findings expose action bridges: anchors, copy instructions, expand control
   assert.match(javascript, /navigator\.clipboard\.writeText/);
   assert.match(javascript, /execCommand\('copy'\)/);
   assert.match(javascript, /hasAttribute\('data-finding'\)/);
+  assert.match(javascript, /addEventListener\('hashchange', openLinkedFinding\)/);
 });
 
 test('copy instruction escapes hostile remediation text', () => {

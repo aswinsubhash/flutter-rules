@@ -138,9 +138,17 @@ window.addEventListener('afterprint', () => {
 
 // Findings use a prefixed element ID so that they cannot collide with section IDs.
 // Links that contain only the finding ID, such as #AUTH-1, also work.
-const anchor = decodeURIComponent(window.location.hash.slice(1));
-const anchored = document.getElementById(anchor) ?? document.getElementById(`finding-${anchor}`);
-if (anchored?.hasAttribute('data-finding')) {
-  anchored.open = true;
-  anchored.scrollIntoView({ block: 'start', behavior: 'instant' });
+function openLinkedFinding() {
+  let anchor;
+  try {
+    anchor = decodeURIComponent(window.location.hash.slice(1));
+  } catch {
+    return;
+  }
+  const linked = document.getElementById(anchor) ?? document.getElementById(`finding-${anchor}`);
+  if (!linked?.hasAttribute('data-finding')) return;
+  linked.open = true;
+  linked.scrollIntoView({ block: 'start', behavior: 'instant' });
 }
+window.addEventListener('hashchange', openLinkedFinding);
+openLinkedFinding();
