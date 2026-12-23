@@ -38,6 +38,7 @@ const controls = {
 const cards = [...document.querySelectorAll('[data-finding]')];
 const groups = [...document.querySelectorAll('[data-finding-group]')];
 const noResults = document.querySelector('[data-no-filter-results]');
+const resultCount = document.querySelector('[data-result-count]');
 
 if (cards.length > 0 && controls.search) {
   const applyFilters = () => {
@@ -56,6 +57,7 @@ if (cards.length > 0 && controls.search) {
       group.hidden = ![...group.querySelectorAll('[data-finding]')].some((card) => !card.hidden);
     }
     noResults.hidden = visible > 0;
+    resultCount.textContent = `Showing ${visible} of ${cards.length}`;
   };
 
   for (const [name, control] of Object.entries(controls)) {
@@ -106,10 +108,39 @@ for (const button of document.querySelectorAll('[data-copy-fix]')) {
   });
 }
 
-const anchored = window.location.hash.length > 1
-  ? document.getElementById(decodeURIComponent(window.location.hash.slice(1)))
-  : null;
+// Marks the topmost section below the header as the current one in the navigation.
+const navLinks = [...document.querySelectorAll('.jump-nav a')];
+const sectionsInView = new Set();
+const sectionObserver = new IntersectionObserver((entries) => {
+  for (const { isIntersecting, target } of entries) {
+    if (isIntersecting) sectionsInView.add(target.id);
+    else sectionsInView.delete(target.id);
+  }
+  const current = navLinks.find((link) => sectionsInView.has(link.hash.slice(1)));
+  if (!current) return;
+  for (const link of navLinks) {
+    if (link === current) link.setAttribute('aria-current', 'true');
+    else link.removeAttribute('aria-current');
+  }
+}, { rootMargin: '-80px 0px -60% 0px' });
+for (const link of navLinks) sectionObserver.observe(document.getElementById(link.hash.slice(1)));
+
+// A closed <details> prints only its summary, so open every visible one for printing.
+let openedForPrint = [];
+window.addEventListener('beforeprint', () => {
+  openedForPrint = [...document.querySelectorAll('details:not([open], [hidden])')];
+  for (const details of openedForPrint) details.open = true;
+});
+window.addEventListener('afterprint', () => {
+  for (const details of openedForPrint) details.open = false;
+  openedForPrint = [];
+});
+
+// Findings use a prefixed element ID so that they cannot collide with section IDs.
+// Links that contain only the finding ID, such as #AUTH-1, also work.
+const anchor = decodeURIComponent(window.location.hash.slice(1));
+const anchored = document.getElementById(anchor) ?? document.getElementById(`finding-${anchor}`);
 if (anchored?.hasAttribute('data-finding')) {
   anchored.open = true;
-  anchored.scrollIntoView({ block: 'start' });
+  anchored.scrollIntoView({ block: 'start', behavior: 'instant' });
 }
