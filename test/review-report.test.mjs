@@ -153,6 +153,9 @@ test('complete report validates and renders every review section', () => {
     'Review Limitations',
     'Classification Reference',
   ]) assert.match(html, new RegExp(heading));
+  const effortLegend = html.match(/<div class="guide-title">Effort<\/div><p>(.*?)<\/p>/)?.[1];
+  assert.match(effortLegend, /not a time estimate/);
+  assert.doesNotMatch(effortLegend, /\d\s*[mhd]\b|multi-day/);
   assert.match(html, /Content-Security-Policy/);
   assert.match(html, /default-src 'none'/);
   assert.match(html, /script-src 'sha256-[A-Za-z0-9+/=]+'/);
@@ -347,6 +350,49 @@ test('schema file is valid JSON and matches the runtime contract version', () =>
   assert.deepEqual(schema.$defs.finding.properties.severity.enum, ['critical', 'high', 'medium', 'low']);
   assert.deepEqual(schema.$defs.finding.properties.riskTier.enum, ['R1', 'R2', 'R3', 'R4']);
   assert.deepEqual(schema.$defs.finding.properties.effort.enum, ['XS', 'S', 'M', 'L', 'XL']);
+});
+
+test('schema and renderer agree on paths and timestamps', () => {
+  const schema = JSON.parse(readFileSync(resolve('src/flutter-rules/schemas/review-report.schema.json'), 'utf8'));
+  const accepts = (change) => {
+    const report = reportFixture();
+    change(report);
+    try {
+      validateReviewReport(report);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const pathPattern = new RegExp(schema.$defs.projectPath.pattern);
+  for (const [path, valid] of [
+    ['lib/a.dart', true],
+    ['.flutter-rules/reviews/a.json', true],
+    ['lib/a..b.dart', true],
+    ['.', false],
+    ['./lib/a.dart', false],
+    ['lib//a.dart', false],
+    ['../a.dart', false],
+    ['lib/../a.dart', false],
+    ['/lib/a.dart', false],
+    ['C:/lib/a.dart', false],
+    ['lib\\a.dart', false],
+  ]) {
+    assert.equal(pathPattern.test(path), valid, `schema: ${path}`);
+    assert.equal(accepts((report) => { report.metadata.scope = [path]; }), valid, `renderer: ${path}`);
+  }
+
+  const timePattern = new RegExp(schema.$defs.metadata.properties.generatedAt.pattern);
+  for (const [time, valid] of [
+    ['2026-08-21T10:20:30Z', true],
+    ['2026-08-21T10:20:30.000Z', true],
+    ['2026-08-21T10:20:30+04:00', false],
+    ['2026-08-21', false],
+  ]) {
+    assert.equal(timePattern.test(time), valid, `schema: ${time}`);
+    assert.equal(accepts((report) => { report.metadata.generatedAt = time; }), valid, `renderer: ${time}`);
+  }
 });
 
 test('browser command selection is platform-specific and uses a file URL', () => {

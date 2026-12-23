@@ -10,12 +10,13 @@ localization shared with reusable feature or UI packages.
 - Apps supporting more than one language should use Flutter gen-l10n with
   `flutter_localizations`, `intl`, `l10n.yaml`, and `.arb` files. Add every
   app-owned user-facing string to every supported language and access it through
-  `context.l10n`.
+  the project's existing accessor. When none exists, default to a `context.l10n`
+  extension over the generated localizations class; gen-l10n does not create it.
 - Apps supporting one language do not need ARB setup. Keep app-owned user-facing
   text in the project's existing strings class (`AppStrings`; default
   `lib/core/utils/app_strings.dart`) and access it through that class.
 - Keep generated app localizations in the host app. App-specific feature
-  folders may use `context.l10n`, but reusable packages must not import the
+  folders may use that accessor, but reusable packages must not import the
   host app's generated localization class.
 - Core and data exceptions or failures must not own localized UI copy.
   Presentation localizes app-owned errors, including frontend validation and
@@ -36,7 +37,7 @@ localization shared with reusable feature or UI packages.
 - Keep reusable package APIs portable: state in, callbacks out, and labels or
   strings in.
 - Pass a typed strings object (for example, `SettingsPageStrings`) from the
-  host app instead of having the package read `context.l10n`.
+  host app instead of having the package read the host's localizations.
 - The host app owns app-specific localization, routing, dependency-injection
   integration, services, and business behavior. A reusable package owns its
   layout and interactions and may own portable internal state and behavior, but

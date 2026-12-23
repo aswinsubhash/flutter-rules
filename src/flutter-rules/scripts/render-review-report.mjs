@@ -542,7 +542,7 @@ export function renderReviewReport(report, {
       <div class="guide-tile"><div class="guide-title">Severity</div><p>Impact severity: <b>Critical</b> (blocker/data-loss), <b>High</b> (major flaw), <b>Medium</b> (partial issue), <b>Low</b> (minor/polish).</p></div>
       <div class="guide-tile"><div class="guide-title">Risk Tier</div><p>Release urgency: <b>R1</b> (Must fix now), <b>R2</b> (Fix before merge), <b>R3</b> (Next cycle), <b>R4</b> (Backlog/Optional).</p></div>
       <div class="guide-tile"><div class="guide-title">Confidence</div><p>Confidence score: <b>High</b> (definitive proof), <b>Medium</b> (probable issue), <b>Low</b> (heuristic/speculative).</p></div>
-      <div class="guide-tile"><div class="guide-title">Effort</div><p>Estimated remediation scope: <b>XS</b> (&lt;10m), <b>S</b> (&lt;1h), <b>M</b> (1-4h), <b>L</b> (1-2d), <b>XL</b> (multi-day refactor).</p></div>
+      <div class="guide-tile"><div class="guide-title">Effort</div><p>Relative remediation scope, not a time estimate: <b>XS</b> (one small local edit), <b>S</b> (one function or file), <b>M</b> (several files in one module), <b>L</b> (crosses modules), <b>XL</b> (architecture-level refactor).</p></div>
     </div>`)}
   </main>
 

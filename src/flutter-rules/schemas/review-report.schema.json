@@ -58,7 +58,7 @@
     "projectPath": {
       "type": "string",
       "minLength": 1,
-      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\\\]+$"
+      "pattern": "^(?!/)(?![A-Za-z]:/)(?!\\.$)(?!\\./)(?!.*//)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\\\]+$"
     },
     "pathList": {
       "type": "array",
@@ -88,7 +88,11 @@
       "properties": {
         "feature": { "$ref": "#/$defs/nonEmptyString" },
         "project": { "$ref": "#/$defs/nonEmptyString" },
-        "generatedAt": { "type": "string", "format": "date-time" },
+        "generatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?Z$"
+        },
         "rulesVersion": { "$ref": "#/$defs/nonEmptyString" },
         "branch": { "$ref": "#/$defs/nonEmptyString" },
         "baseline": { "$ref": "#/$defs/nonEmptyString" },

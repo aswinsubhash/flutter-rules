@@ -171,6 +171,9 @@ return Scaffold(
 // flutter-rules: allow-manual-bloc-test -- coordinates two dependent streams
 ```
 
+- One `blocTest` in a file does not cover manual stream assertions beside it. The
+  comment applies to the whole file, so keep excepted tests in their own file
+  when the remaining tests can use `bloc_test`.
 - Repeat every manual-test exception and its reason in the final response.
 - Widget tests do not require `bloc_test` unless they directly assert Bloc/Cubit
   transitions.

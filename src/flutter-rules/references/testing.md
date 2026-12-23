@@ -12,17 +12,21 @@
 
 ### Prove every test can fail
 
-- A new or changed test is complete only after it has been seen failing while
-  the behavior it names is missing or broken, and passing once it is correct.
+- A new test, or a test whose assertions, setup, or exercised behavior changed,
+  is complete only after it has been seen failing while the behavior it names is
+  missing or broken, and passing once it is correct.
+- A test that was only moved or renamed needs no new failure proof. Run it once
+  after the move and confirm it passes.
 - For a fix, run the test before applying the fix. For a test added to working
   code, break that behavior on purpose and confirm the test fails.
-- Before breaking code on purpose, save a copy of the file. Restore from that
-  copy and compare the two. Never restore with `git checkout` or `git restore`,
-  which can discard uncommitted work.
+- Before breaking code on purpose, save a copy of the file outside the project
+  tree. Restore from that copy, confirm the two are identical, then delete the
+  copy. Never restore with `git checkout` or `git restore`, which can discard
+  uncommitted work.
 - Check that the assertion cannot pass by accident: values tied to the right
   widget, no match on blank or default output, no dependence on test order or
   on state cached by an earlier test.
-- State in the final response how each test was seen to fail.
+- State in the final response how each of these tests was seen to fail.
 
 ## Native plugin flows
 
@@ -55,6 +59,7 @@ with these required paths:
 | --- | --- |
 | `lib/features/<feature>/<layer>/<file>.dart` | `test/features/<feature>/<layer>/<file>_test.dart` |
 | `lib/core/<layer>/<file>.dart` | `test/core/<layer>/<file>_test.dart` |
+| `lib/<directory>/<file>.dart`, such as `lib/app/router/` | `test/<directory>/<file>_test.dart` |
 
 `<layer>` may be a nested path such as `data/repositories` or
 `presentation/bloc`; mirror every directory level.
@@ -111,9 +116,14 @@ Rules skill directory:
 node "<skill-root>/scripts/validate-test-policy.mjs" --project .
 ```
 
-The validator checks staged, unstaged, and untracked Dart tests. Use repeated
-`--file <path>` arguments only when validating an explicit file set outside the
-normal Git workflow. Fix every violation before completion.
+The validator checks staged, unstaged, and untracked Dart tests. When some of the
+work is already committed, add `--base <ref>` with the branch or commit the work
+started from; it then also checks every test changed since the merge-base with
+that ref. Use repeated `--file <path>` arguments only when validating an explicit
+file set outside the normal Git workflow. Fix every violation before completion.
+
+The message "nothing was validated" is not a pass when the task created or
+modified tests. Run the validator again with `--base` or `--file`.
 
 A genuinely app-wide root test that imports feature or core code requires an
 auditable exception with a concrete reason:

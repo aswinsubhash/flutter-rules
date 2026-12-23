@@ -5,7 +5,7 @@ Use this workflow whenever the user asks Flutter Rules to review an implemented 
 ## Review boundary
 
 - Treat the review as read-only except for `.flutter-rules/reviews/` artifacts.
-- Do not fix findings, add dependencies, reorganize code, or edit project configuration during the review.
+- Do not fix findings, add dependencies, reorganize code, or edit project configuration during the review. Fixes between the rounds of a loop follow "Repeated review and fix loops" below.
 - Check whether `.flutter-rules/reviews/` is ignored. If it is not, disclose that the artifacts are untracked and ask before editing `.gitignore`.
 
 ## Determine the scope
@@ -13,8 +13,8 @@ Use this workflow whenever the user asks Flutter Rules to review an implemented 
 Use the first reliable source below:
 
 1. A user-supplied commit range, comparison branch, or file list.
-2. Current staged, unstaged, and relevant untracked feature work.
-3. The feature branch compared with the merge-base of the detected default branch.
+2. On a feature branch, everything since the merge-base with the detected default branch: committed work together with staged, unstaged, and relevant untracked feature work.
+3. On the default branch, the staged, unstaged, and relevant untracked feature work.
 
 If the baseline or feature boundary is still ambiguous, ask the user before reviewing. Record the baseline, target, included files, and limitations in the report.
 
@@ -25,6 +25,7 @@ Inspect directly changed files and only the affected dependency, public API, rou
 - Read the implementation and acceptance criteria before judging it.
 - Read only Flutter Rules references relevant to the changed and affected surfaces.
 - Run appropriate project validation when available, including `flutter analyze` and focused tests. Record every check as `passed`, `failed`, `blocked`, or `not-run`; never imply an unexecuted check passed.
+- When the reviewed range changes Dart tests, run the policy validator from `references/testing.md` with `--base <baseline>` and record it as a validation.
 - Separate confirmed findings, findings that need verification, passed checks, and unverified areas. Mark findings that predate the feature with `provenance: affected-pre-existing` when the current change materially exposes or affects them.
 - A confirmed finding requires exact project-relative file and line evidence. When its impact depends on a specific entry path or runtime flow, also require acceptance criteria, product evidence, or reproducible runtime evidence. Mark an incomplete concern `needs-verification` instead of asserting it as a defect.
 - A finding that depends on an unsupported or unverified entry path, such as a technically addressable route that is not a product-supported deep link (see `references/navigation.md`), is `needs-verification`, not `confirmed`.
@@ -42,6 +43,8 @@ Keep these dimensions independent:
 | Confidence | `high`, `medium`, `low` | Strength of the available evidence |
 | Effort | `XS`, `S`, `M`, `L`, `XL` | Relative remediation scope, not a time estimate |
 
+Size effort by scope: `XS` is one small local edit, `S` is one function or file, `M` is several files in one module, `L` crosses modules, and `XL` is an architecture-level refactor.
+
 Use `critical` only for outcomes such as exploitable security compromise, unrecoverable data loss, authentication bypass, or application-wide failure. Architecture, style, and documentation issues are not critical unless their demonstrated impact warrants it.
 
 Do not assign `medium` or `high` severity to hypothetical navigation behavior without acceptance criteria, product evidence, or reproducible runtime evidence.
@@ -54,15 +57,17 @@ Do not assign `medium` or `high` severity to hypothetical navigation behavior wi
 ## Repeated review and fix loops
 
 - Run a review, fix and review-again loop only when the user asks for it. That request authorizes remediation between rounds.
-- Before the first round, propose a round limit and a list of accepted limitations (each with a reason), save them to a file under `.flutter-rules/reviews/`, and get the user's approval.
-- Give that file to every reviewer. Add to it only with the user's approval.
-- Use a fresh reviewer each round.
-- Stop when a round reports no actionable findings or the round limit is reached.
-- In the final report, list every accepted limitation as still unfixed, and state what the last round did not cover.
+- Before the first round, propose a round limit and a list of accepted limitations (each with a reason), save them to `.flutter-rules/reviews/<YYYYMMDDTHHMMSSZ>-<feature-slug>-loop.md`, and get the user's approval.
+- Give that loop file to every reviewer. Add to it only with the user's approval.
+- Use a fresh reviewer each round: a subagent or new session that has not seen earlier rounds and receives only the review scope and the loop file. If the host cannot start one, say so before the first round and record it as a review limitation.
+- Treat each round as a full review with its own report directory. Render intermediate rounds with `--no-open` and open only the final report.
+- Between rounds, fix only `confirmed` findings, following the workflow in `SKILL.md`. Leave `needs-verification` findings for the user.
+- Stop when a round reports no confirmed findings or the round limit is reached.
+- In the final report, add each accepted limitation to `metadata.limitations` with the prefix `Accepted limitation (unfixed):`, record the round number there, and list what the last round did not cover in `unverifiedAreas`.
 
 ## Report data
 
-Read `schemas/review-report.schema.json` and create a conforming JSON document. Each finding must include:
+Read `schemas/review-report.schema.json` and create a conforming JSON document. Set `metadata.rulesVersion` to `metadata.version` from this skill's `SKILL.md` frontmatter, and `metadata.generatedAt` to the current UTC time ending in `Z`. Each finding must include:
 
 - A stable ID, concise title, status, provenance, severity, risk tier, confidence, and effort.
 - Affected modules and project-relative files.
@@ -83,6 +88,6 @@ The renderer computes counts and ordering; do not add duplicate summary totals.
    node "<skill-root>/scripts/render-review-report.mjs" <review.json> --output <review.html>
    ```
 
-   The renderer opens the report by default. Use `--no-open` only for headless environments or when the user asks not to open it.
+   The renderer opens the report by default. Use `--no-open` only for headless environments, intermediate loop rounds, or when the user asks not to open it.
 4. Treat a browser-launch failure as non-fatal and give the user the absolute HTML path.
-5. Report both artifact paths, summarize the highest-risk findings, disclose limitations and untracked artifact status, and wait for the user's decisions. Do not begin remediation automatically.
+5. Report both artifact paths, summarize the highest-risk findings, disclose limitations and untracked artifact status, and wait for the user's decisions. Do not begin remediation automatically outside an approved loop.

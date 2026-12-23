@@ -20,26 +20,40 @@ function projectPath(value, projectRoot) {
   return path;
 }
 
-function gitPaths(projectRoot, args) {
+function git(projectRoot, args) {
   const result = spawnSync('git', args, { cwd: projectRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   if (result.status !== 0) throw new Error((result.stderr || 'git command failed').trim());
-  return result.stdout.split('\0').filter(Boolean).map(normalizePath);
+  return result.stdout;
 }
 
-export function changedDartFiles(projectRoot) {
+function gitPaths(projectRoot, args) {
+  return git(projectRoot, args).split('\0').filter(Boolean).map(normalizePath);
+}
+
+function changedSince(projectRoot, ref) {
+  // --relative keeps paths project-relative when the project is a subdirectory of the repository.
+  return gitPaths(projectRoot, ['diff', '--name-only', '--relative', '--diff-filter=ACMR', '-z', ref, '--', '*.dart']);
+}
+
+export function changedDartFiles(projectRoot, { base } = {}) {
   let tracked;
-  try {
-    tracked = gitPaths(projectRoot, ['diff', '--name-only', '--diff-filter=ACMR', '-z', 'HEAD', '--', '*.dart']);
-  } catch (error) {
-    if (!/unknown revision|ambiguous argument|bad revision/i.test(error.message)) throw error;
-    tracked = gitPaths(projectRoot, ['ls-files', '--cached', '-z', '--', '*.dart']);
+  if (base) {
+    if (base.startsWith('-')) throw new Error(`--base must be a Git ref: ${base}`);
+    tracked = changedSince(projectRoot, git(projectRoot, ['merge-base', base, 'HEAD']).trim());
+  } else {
+    try {
+      tracked = changedSince(projectRoot, 'HEAD');
+    } catch (error) {
+      if (!/unknown revision|ambiguous argument|bad revision/i.test(error.message)) throw error;
+      tracked = gitPaths(projectRoot, ['ls-files', '--cached', '-z', '--', '*.dart']);
+    }
   }
   const untracked = gitPaths(projectRoot, ['ls-files', '--others', '--exclude-standard', '-z', '--', '*.dart']);
   return [...new Set([...tracked, ...untracked])].sort();
 }
 
 function packageName(pubspec) {
-  return pubspec.match(/^name:\s*([A-Za-z0-9_-]+)\s*$/m)?.[1] ?? null;
+  return pubspec.match(/^name:[ \t]*(['"]?)([A-Za-z0-9_-]+)\1[ \t]*(?:[ \t]#.*)?$/m)?.[2] ?? null;
 }
 
 function hasDevDependency(pubspec, dependency) {
@@ -80,8 +94,8 @@ function directive(source, name) {
 }
 
 function expectedProductionPath(testPath) {
-  const match = testPath.match(/^test\/(features|core)\/(.+)_test\.dart$/);
-  return match ? `lib/${match[1]}/${match[2]}.dart` : null;
+  const match = testPath.match(/^test\/(.+)_test\.dart$/);
+  return match ? `lib/${match[1]}.dart` : null;
 }
 
 function expectedTestPath(productionPath) {
@@ -100,12 +114,19 @@ function bestExpectedPath(testPath, imports) {
 }
 
 function isTransitionTest(testPath, source, imports) {
-  const widgetOnly = /\btestWidgets\s*\(/.test(source) && !/(^|[^A-Za-z])test\s*\(/m.test(source);
-  const manualTransition = /\bexpectLater\s*\(/.test(source) && /(?:\.stream\b|\bemits(?:InOrder|Through)?\b)/.test(source);
-  if (widgetOnly && !manualTransition && !/\bblocTest\s*</.test(source)) return false;
+  const usesBlocTest = /\bblocTest\s*</.test(source);
+  const hasPlainTest = /(^|[^A-Za-z])test\s*\(/m.test(source);
   const namedForBloc = /_(?:bloc|cubit)_test\.dart$/.test(testPath);
   const importsBloc = imports.some((path) => /_(?:bloc|cubit)\.dart$/.test(path));
-  return namedForBloc || manualTransition || (importsBloc && /(^|[^A-Za-z])test\s*\(/m.test(source)) || /\bblocTest\s*</.test(source);
+  // A stream assertion is a Bloc/Cubit transition only when the file is about one;
+  // the type-name match covers Blocs reached through a barrel import.
+  const blocSubject = namedForBloc || importsBloc || /\b[A-Z]\w*(?:Bloc|Cubit)\b/.test(source);
+  const manualTransition = blocSubject
+    && /\bexpectLater\s*\(/.test(source)
+    && /(?:\.stream\b|\bemits(?:InOrder|Through)?\b)/.test(source);
+  const widgetOnly = /\btestWidgets\s*\(/.test(source) && !hasPlainTest;
+  if (widgetOnly && !manualTransition && !usesBlocTest) return false;
+  return namedForBloc || manualTransition || (importsBloc && hasPlainTest) || usesBlocTest;
 }
 
 function typedBlocTest(source) {
@@ -130,11 +151,18 @@ function typedBlocTest(source) {
   return false;
 }
 
+// Matches a manual assertion on a Bloc/Cubit stream, such as
+// expectLater(loginBloc.stream, ...) or expect(LoginCubit(repo).stream, ...).
+// Streams of other subjects, such as a fake repository, are not transitions.
+function assertsBlocStream(source) {
+  return /\bexpect(?:Later)?\s*\(\s*[\w.]*(?:bloc|cubit)\w*(?:\([^;]*?\))?\s*\.stream\b/i.test(source);
+}
+
 function issue(code, file, message, expected) {
   return { code, file, message, ...(expected ? { expected } : {}) };
 }
 
-export function validateTestPolicy({ projectRoot = process.cwd(), files } = {}) {
+export function validateTestPolicy({ projectRoot = process.cwd(), files, base } = {}) {
   const root = resolve(projectRoot);
   const pubspecPath = resolve(root, 'pubspec.yaml');
   if (!existsSync(pubspecPath)) throw new Error(`Flutter project pubspec.yaml not found: ${pubspecPath}`);
@@ -142,7 +170,7 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files } = {}) 
   const projectName = packageName(pubspec);
   if (!projectName) throw new Error('pubspec.yaml must define a package name.');
 
-  const candidates = files?.length ? files.map((path) => projectPath(path, root)) : changedDartFiles(root);
+  const candidates = files?.length ? files.map((path) => projectPath(path, root)) : changedDartFiles(root, { base });
   const testFiles = [...new Set(candidates)]
     .filter((path) => path.startsWith('test/') && path.endsWith('_test.dart'))
     .sort();
@@ -158,14 +186,15 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files } = {}) 
     const productionImports = relevantProductionImports(imports);
     const rootReason = directive(source, ROOT_EXCEPTION);
     const expectedProduction = expectedProductionPath(file);
+    const expectedDirectory = dirname(expectedProduction);
+    // A test directly under test/ mirrors lib/ itself, where every import would match.
+    const mapped = existsSync(resolve(root, expectedProduction))
+      || (expectedDirectory !== 'lib' && imports.some((path) => path.startsWith(`${expectedDirectory}/`)));
 
-    if (expectedProduction) {
-      const expectedDirectory = `${dirname(expectedProduction)}/`;
-      const hasMappedProduction = existsSync(resolve(root, expectedProduction))
-        || productionImports.some((path) => path.startsWith(expectedDirectory));
-      if (!hasMappedProduction) {
-        errors.push(issue('TEST_PATH_UNMAPPED', file, 'Test path does not map to an existing production file or same-layer production import.', expectedProduction));
-      }
+    if (mapped) {
+      // Mirrors a production file or sits beside the production code it imports.
+    } else if (/^test\/(?:features|core)\//.test(file)) {
+      errors.push(issue('TEST_PATH_UNMAPPED', file, 'Test path does not map to an existing production file or same-layer production import.', expectedProduction));
     } else if (productionImports.length && !rootReason) {
       errors.push(issue(
         'TEST_PATH_NOT_MIRRORED',
@@ -191,6 +220,8 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files } = {}) 
     }
     if (!typedBlocTest(source)) {
       errors.push(issue('BLOC_TEST_USAGE', file, 'Use blocTest<BlocType, StateType>(...) for Bloc/Cubit transitions, or document an approved manual exception.'));
+    } else if (assertsBlocStream(source)) {
+      errors.push(issue('BLOC_TEST_MANUAL', file, 'This file also asserts a Bloc/Cubit stream manually. Convert those tests to blocTest<BlocType, StateType>(...), or document an approved manual exception.'));
     }
   }
 
@@ -204,6 +235,9 @@ function parseArgs(argv) {
     if (value === '--project') {
       if (!argv[index + 1]) throw new Error('--project requires a directory.');
       options.projectRoot = argv[index += 1];
+    } else if (value === '--base') {
+      if (!argv[index + 1]) throw new Error('--base requires a Git ref.');
+      options.base = argv[index += 1];
     } else if (value === '--file') {
       if (!argv[index + 1]) throw new Error('--file requires a project-relative test path.');
       options.files.push(argv[index += 1]);
@@ -215,6 +249,9 @@ function parseArgs(argv) {
 }
 
 function formatResult(result) {
+  if (!result.files.length) {
+    return 'No changed Dart tests found; nothing was validated. Pass --base <ref> to include committed work, or --file <path> for an explicit set.';
+  }
   if (!result.errors.length) {
     const summary = `Test policy validation passed (${result.files.length} changed test${result.files.length === 1 ? '' : 's'}).`;
     if (!result.exceptions.length) return summary;
@@ -233,7 +270,7 @@ function formatResult(result) {
 export function run(argv = process.argv.slice(2), { log = console.log, error = console.error } = {}) {
   const options = parseArgs(argv);
   if (options.help) {
-    log('Usage: validate-test-policy.mjs [--project <dir>] [--file <test.dart> ...] [--json]');
+    log('Usage: validate-test-policy.mjs [--project <dir>] [--base <ref>] [--file <test.dart> ...] [--json]');
     return 0;
   }
   const result = validateTestPolicy(options);

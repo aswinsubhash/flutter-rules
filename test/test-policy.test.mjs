@@ -35,7 +35,29 @@ function withProject(options, callback) {
   }
 }
 
-const blocProduction = 'lib/features/login/presentation/bloc/login_bloc.dart';
+function git(root, ...args) {
+  const result = spawnSync('git', args, {
+    cwd: root,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+
+function commitAll(root, message) {
+  git(root, 'add', '.');
+  git(root, 'commit', '--quiet', '-m', message);
+  return git(root, 'rev-parse', 'HEAD');
+}
+
+const blocProduction ='lib/features/login/presentation/bloc/login_bloc.dart';
 const blocTestPath = 'test/features/login/presentation/bloc/login_bloc_test.dart';
 const blocImport = "import 'package:example_app/features/login/presentation/bloc/login_bloc.dart';\n";
 
@@ -170,24 +192,117 @@ test('changed-file detection includes untracked Dart tests before the first comm
 
 test('changed-file detection includes staged tests after a commit', () => {
   withProject({}, (root) => {
-    assert.equal(spawnSync('git', ['init', '--quiet'], { cwd: root }).status, 0);
+    git(root, 'init', '--quiet');
     write(root, 'test/widget_test.dart', 'void main() {}\n');
-    assert.equal(spawnSync('git', ['add', '.'], { cwd: root }).status, 0);
-    const commit = spawnSync('git', ['commit', '--quiet', '-m', 'baseline'], {
-      cwd: root,
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: 'Test',
-        GIT_AUTHOR_EMAIL: 'test@example.com',
-        GIT_COMMITTER_NAME: 'Test',
-        GIT_COMMITTER_EMAIL: 'test@example.com',
-      },
-    });
-    assert.equal(commit.status, 0, commit.stderr);
+    commitAll(root, 'baseline');
     write(root, 'test/widget_test.dart', 'void main() { testWidgets(); }\n');
-    assert.equal(spawnSync('git', ['add', 'test/widget_test.dart'], { cwd: root }).status, 0);
+    git(root, 'add', 'test/widget_test.dart');
     assert.deepEqual(changedDartFiles(root), ['test/widget_test.dart']);
+  });
+});
+
+test('changed-file detection is project-relative inside a larger repository', () => {
+  withProject({}, (root) => {
+    git(root, 'init', '--quiet');
+    write(root, 'apps/mobile/pubspec.yaml', 'name: mobile\n');
+    write(root, 'apps/mobile/test/widget_test.dart', 'void main() {}\n');
+    write(root, 'test/other_test.dart', 'void main() {}\n');
+    commitAll(root, 'baseline');
+    write(root, 'apps/mobile/test/widget_test.dart', 'void main() { testWidgets(); }\n');
+    write(root, 'test/other_test.dart', 'void main() { testWidgets(); }\n');
+    assert.deepEqual(changedDartFiles(join(root, 'apps/mobile')), ['test/widget_test.dart']);
+  });
+});
+
+test('--base validates committed tests and an empty change set is not reported as a pass', () => {
+  withProject({}, (root) => {
+    git(root, 'init', '--quiet');
+    write(root, blocProduction, 'class LoginBloc {}\n');
+    const base = commitAll(root, 'baseline');
+    write(root, 'test/login_bloc_test.dart', `${blocImport}void main() {}\n`);
+    commitAll(root, 'flat test');
+
+    const output = [];
+    const capture = { log: (message) => output.push(message), error: (message) => output.push(message) };
+    assert.equal(run(['--project', root], capture), 0);
+    assert.match(output.at(-1), /nothing was validated/);
+    assert.doesNotMatch(output.at(-1), /passed/);
+
+    assert.equal(run(['--project', root, '--base', base], capture), 1);
+    assert.match(output.at(-1), /TEST_PATH_NOT_MIRRORED/);
+
+    assert.throws(() => run(['--project', root, '--base', '--output=x'], capture), /must be a Git ref/);
+    assert.throws(() => run(['--project', root, '--base'], capture), /requires a Git ref/);
+  });
+});
+
+test('stream assertions require blocTest only when the subject is a Bloc or Cubit', () => {
+  withProject({}, (root) => {
+    const file = 'test/core/services/connectivity_service_test.dart';
+    write(root, 'lib/core/services/connectivity_service.dart', 'class ConnectivityService {}\n');
+    write(root, file, "import 'package:example_app/core/services/connectivity_service.dart';\nvoid main() { test('emits', () async { await expectLater(ConnectivityService().stream, emitsInOrder([true])); }); }\n");
+    assert.deepEqual(validate(root, [file]).errors, []);
+
+    write(root, 'lib/features/login/login.dart', "export 'presentation/bloc/login_bloc.dart';\n");
+    write(root, file, "import 'package:example_app/features/login/login.dart';\nimport 'package:example_app/core/services/connectivity_service.dart';\nvoid main() { test('emits', () async { await expectLater(LoginBloc().stream, emitsInOrder([true])); }); }\n");
+    assert.deepEqual(validate(root, [file]).errors.map(({ code }) => code), [
+      'BLOC_TEST_DEPENDENCY',
+      'BLOC_TEST_IMPORT',
+      'BLOC_TEST_USAGE',
+    ]);
+  });
+});
+
+test('one blocTest does not cover undocumented manual Bloc stream assertions', () => {
+  withProject({ blocTest: true }, (root) => {
+    write(root, blocProduction, 'class LoginBloc {}\n');
+    const source = (extra, directive = '') => `${directive}${blocImport}import 'package:bloc_test/bloc_test.dart';\nvoid main() {\n  blocTest<LoginBloc, LoginState>('loads', build: () => LoginBloc());\n  test('extra', () async { ${extra} });\n}\n`;
+    const codes = (content) => {
+      write(root, blocTestPath, content);
+      return validate(root, [blocTestPath]).errors.map(({ code }) => code);
+    };
+
+    for (const manual of [
+      'await expectLater(bloc.stream, emits(1));',
+      'expect(LoginBloc(FakeRepository()).stream, emitsInOrder([1]));',
+      'await expectLater(\n    loginCubit.stream.skip(1),\n    emits(1),\n  );',
+    ]) assert.deepEqual(codes(source(manual)), ['BLOC_TEST_MANUAL'], manual);
+
+    assert.deepEqual(codes(source('await expectLater(repository.stream, emits(1));')), []);
+    assert.deepEqual(codes(source('expect(LoginBloc().state, LoginInitial());')), []);
+    assert.deepEqual(codes(source(
+      'await expectLater(bloc.stream, emits(1));',
+      '// flutter-rules: allow-manual-bloc-test -- coordinates two dependent streams\n',
+    )), []);
+  });
+});
+
+test('pubspec package names may be quoted or followed by a comment', () => {
+  for (const name of ['example_app # the app', '"example_app"', "'example_app'  # the app", 'example_app\r']) {
+    withProject({}, (root) => {
+      write(root, 'pubspec.yaml', `name: ${name}\ndescription: Example\n`);
+      write(root, blocProduction, 'class LoginBloc {}\n');
+      write(root, 'test/login_bloc_test.dart', `${blocImport}void main() {}\n`);
+      const { errors } = validate(root, ['test/login_bloc_test.dart']);
+      assert.ok(errors.some(({ code }) => code === 'TEST_PATH_NOT_MIRRORED'), name);
+    });
+  }
+});
+
+test('every lib directory can be mirrored without a root-test exception', () => {
+  withProject({}, (root) => {
+    const pageImport = "import 'package:example_app/features/login/presentation/pages/login_page.dart';\n";
+    write(root, 'lib/features/login/presentation/pages/login_page.dart', 'class LoginPage {}\n');
+    write(root, 'lib/app/router/app_router.dart', 'class AppRouter {}\n');
+    const mirrored = 'test/app/router/app_router_test.dart';
+    const behavior = 'test/app/router/auth_redirect_test.dart';
+    const unrelated = 'test/misc/login_page_test.dart';
+    write(root, mirrored, `${pageImport}void main() {}\n`);
+    write(root, behavior, `${pageImport}import 'package:example_app/app/router/app_router.dart';\nvoid main() {}\n`);
+    write(root, unrelated, `${pageImport}void main() {}\n`);
+
+    assert.deepEqual(validate(root, [mirrored, behavior]).errors, []);
+    assert.deepEqual(validate(root, [unrelated]).errors.map(({ code }) => code), ['TEST_PATH_NOT_MIRRORED']);
   });
 });
 
