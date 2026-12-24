@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         node: ['20', '22', '24']
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       - name: Use Node.js ${{ matrix.node }}
@@ -30,6 +30,47 @@ jobs:
         run: npm test
       - name: Inspect npm package
         run: npm run pack:check
+
+  # One job for every Node.js version: GitHub often has too few macOS runners,
+  # and a job that gets none within 15 minutes fails the whole run.
+  macos:
+    name: Node 20, 22 and 24 on macos-latest
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Use Node.js 20
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '20'
+          cache: npm
+      - name: Check with Node.js 20
+        run: |
+          node --version
+          npm ci
+          npm test
+          npm run pack:check
+      - name: Use Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Check with Node.js 22
+        run: |
+          node --version
+          npm ci
+          npm test
+          npm run pack:check
+      - name: Use Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Check with Node.js 24
+        run: |
+          node --version
+          npm ci
+          npm test
+          npm run pack:check
 
   validate:
     runs-on: ubuntu-latest
