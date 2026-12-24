@@ -548,6 +548,20 @@ test('a shared fixture has the value that reaches each test', () => {
       ['Stream<int> build() => cubit.stream;', 'expectLater(build(), emits(1));'],
       ['Stream<int> build() { if (x) { return cubit.stream; } return other; }', 'final states = build(); expectLater(states, emits(1));'],
       ['Future<int> next() async { return await cubit.stream.first; }', 'expect(await next(), 1);'],
+      ['void check(String label, Stream<int> actual, Stream<int> other) { expectLater(actual, emits(1)); }', "check('login', cubit.stream, repository.stream);"],
+      ['void check(Map<String, int> map, {required Stream<int> actual}) { expectLater(actual, emits(1)); }', 'check(<String, int>{}, actual: cubit.stream);'],
+      ['void check(Stream<int> actual, {String? label}) { expectLater(actual, emits(1)); }', "check(label: 'x', cubit.stream);"],
+      ['', 'final states = <int>[]; cubit.stream.listen(states.add); states.clear(); cubit.next(); await tester.pump(); expect(states, [2]);'],
+      ['', 'var states = <int>[]; cubit.stream.listen((state) => states.add(state)); states = []; cubit.next(); expect(states, [2]);'],
+      ['', 'cubit.stream.listen((state) { [1].forEach((other) => expect(state, other)); });'],
+      ['void check(Stream<int> states) { states = states.skip(1); expectLater(states, emits(1)); }', 'check(cubit.stream);'],
+      ['void check({int count = 1, required Stream<int> states}) { expectLater(states, emits(1)); }', 'check(states: cubit.stream);'],
+      ['', 'final same = await cubit.stream.first == 1; expect(same, isTrue);'],
+      ['', 'final sub = cubit.stream.listen(use); sub.onData((state) => expect(state, 2));'],
+      ['', 'cubit.stream.listen(use)..onData((state) => expect(state, 2));'],
+      ['', 'await for (final model.State state in cubit.stream.take(1)) { expect(state, 2); }'],
+      ['', 'await for (final state in (cubit.stream.take(1))) { expect(state, 2); }'],
+      ['', 'await for (var state in ((cubit.stream))) expect(state, 2);'],
     ]) assert.deepEqual(both(helper, body), flagged, `${helper} ${body}`);
     for (const [helper, body] of [
       ['', 'cubit.stream..skip(1).listen((state) => rebuild(state)); expect(find.text("a"), findsOneWidget);'],
@@ -558,10 +572,41 @@ test('a shared fixture has the value that reaches each test', () => {
       ['', 'final states = <int>[]; cubit.stream.listen(states.add); final other = <int>[]; expect(other, isEmpty);'],
       ['void check(Stream<int> a, Stream<int> b) { use(a); expectLater(b, emits(1)); }', 'check(cubit.stream, repository.stream);'],
       ['void check(int state) { use(state); }', 'cubit.stream.listen(check);'],
+      // Arguments keep their position next to strings, generics and named arguments.
+      ['void check(String label, Stream<int> actual, Stream<int> other) { expectLater(actual, emits(1)); }', "check('login', repository.stream, cubit.stream);"],
+      ['void check(Map<String, int> map, Stream<int> actual, Stream<int> other) { expectLater(actual, emits(1)); }', 'check(<String, int>{}, repository.stream, cubit.stream);'],
+      ['void check(Stream<int> other, {String? label}) { use(other); }', "check(label: 'x', cubit.stream);"],
+      // A list has no states before the subscription, or after it is cleared or replaced.
+      ['', 'final states = <int>[]; expect(states, isEmpty); final sub = cubit.stream.listen(states.add);'],
+      ['', 'final states = <int>[]; cubit.stream.listen(states.add); await tester.pump(); states.clear(); expect(states, isEmpty); expect(states, hasLength(0));'],
+      ['', 'var states = <int>[]; cubit.stream.listen(states.add); states = [1]; await tester.pump(); expect(states, [1]);'],
+      // Another variable with the same name, or a new value, is not the state.
+      ['', 'cubit.stream.listen((state) { [1].forEach((state) => expect(state, 1)); });'],
+      ['', 'cubit.stream.listen((state) { for (final state in [1]) { expect(state, 1); } });'],
+      ['', 'cubit.stream.listen((state) { int state = 1; expect(state, 1); });'],
+      ['', 'cubit.stream.listen((state) { try { use(state); } catch (state) { expect(state, isNull); } });'],
+      ['void check(Stream<int> states) { states = repository.stream; expectLater(states, emits(1)); }', 'check(cubit.stream);'],
+      // Comparing the stream does not read its states.
+      ['void check(bool same) { expect(same, isTrue); }', 'check(cubit.stream == repository.stream);'],
+      ['void check(bool typed) { expect(typed, isTrue); }', 'check(cubit.stream is Stream<int>);'],
+      ['bool same() => cubit.stream != repository.stream;', 'expect(same(), isTrue);'],
+      ['bool same() { return cubit.stream == repository.stream; }', 'expect(same(), isTrue);'],
+      ['', 'final same = cubit.stream == repository.stream; expect(same, isTrue); expect(cubit.stream == other, isFalse);'],
+      // Subscriptions and completion values are not states.
+      ['', 'await cubit.stream.listen(use).asFuture<int>(42).then((value) => expect(value, 42));'],
+      ['', 'final value = await cubit.stream.drain(42); expect(value, 42);'],
+      ['', 'final sub = cubit.stream.listen(use); expect(sub.isPaused, isFalse); expect(sub, isNotNull);'],
       ['Stream<int> build() { list.map((e) { return cubit.stream; }); return repository.stream; }', 'expectLater(build(), emits(1));'],
       ['Future<int> next() async { return await cubit.stream.first; }', 'await next(); expect(find.text("a"), findsOneWidget);'],
       ['void loop(Stream<int> s) { loop(s); }', 'loop(cubit.stream);'],
     ]) assert.deepEqual(both(helper, body), [], `${helper} ${body}`);
+
+    // A list that setUp fills is asserted by the tests of the group.
+    const list = 'final states = <int>[];\n';
+    const collect = 'setUp(() { cubit.stream.listen(states.add); });\n';
+    const widget = (body) => `testWidgets('w', (tester) async { ${body} });\n`;
+    assert.deepEqual(codes(`${list}${collect}${widget('expect(states, [1]);')}`).includes('BLOC_TEST_MANUAL'), true);
+    assert.deepEqual(codes(`${list}${widget('cubit.stream.listen(states.add);')}${widget('expect(states, isEmpty);')}`), []);
 
     // The blocTest exemption covers what blocTest reads, not later uses of the same stream.
     const asserted = "test('emits', () { expectLater(states, emits(1)); });";
