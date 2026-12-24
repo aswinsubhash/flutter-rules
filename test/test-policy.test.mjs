@@ -460,6 +460,24 @@ test('a shared fixture has the value that reaches each test', () => {
       assert.deepEqual(lazy(eager, `test('s', () { use(captured); }, ${running});\n${active}`), [], running);
     }
 
+    // The closest explicit skip setting wins.
+    for (const running of [
+      "group('s', () { test('s', () { use(captured); }, skip: false); }, skip: true);",
+      "group('s', () { group('t', () { test('s', () { use(captured); }); }, skip: false); }, skip: 'later');",
+      "void tests() { test('s', () { use(captured); }, skip: false); }\ngroup('s', tests, skip: true);",
+      "blocTest<A, B>('s', build: () => A(), verify: (_) { use(captured); }, skip: 1);",
+    ]) assert.deepEqual(lazy(eager, `${running}\n${active}`), [], running);
+    assert.deepEqual(lazy(eager, `group('s', () { group('t', () { test('s', () { use(captured); }); }, skip: true); }, skip: false);\n${active}`), flagged);
+    assert.deepEqual(lazy(eager, `group('s', () { test('s', () { use(captured); }, skip: null); }, skip: true);\n${active}`), flagged);
+
+    // setUpAll and tearDownAll follow their group, also when each of its tests is skipped.
+    for (const hook of ['setUpAll', 'tearDownAll']) {
+      const once = (skip) => `group('s', () { ${hook}(() { use(captured); }); test('s', () {}, skip: true); }${skip});\n`;
+      assert.deepEqual(lazy(eager, once('') + active), [], hook);
+      assert.deepEqual(lazy(eager, once(', skip: true') + active), flagged, hook);
+      assert.deepEqual(lazy(eager, active + once('')), flagged, hook);
+    }
+
     // Callbacks from addTearDown run before regular tearDown callbacks.
     const cleanup = (body, regular) => `setUp(() { ${body} addTearDown(() { use(captured); }); });\ntearDown(() { ${regular} use(captured); });\n`;
     assert.deepEqual(lazy(shareds, cleanup(cubit, repository) + assertsCaptured), flagged);
@@ -474,6 +492,24 @@ test('a shared fixture has the value that reaches each test', () => {
     assert.deepEqual(inTest('expect(cubit.stream.isBroadcast, isTrue);'), []);
     assert.deepEqual(inTest('final states = cubit.stream; expect(states.isBroadcast, isTrue);'), []);
     assert.deepEqual(codes("testWidgets('a', (tester) async { final state = await cubit.stream.first; expect(state.runtimeType, LoggedIn); });"), flagged);
+
+    const inWidgetTest = (body) => codes(`testWidgets('a', (tester) async { ${body} });`);
+    for (const state of [
+      'cubit.stream.cast<LoginState>().first',
+      '(cubit.stream).first',
+      '(cubit.stream as Stream<LoginState>).first',
+      'cubit.stream.reduce((a, b) => b)',
+      'cubit.stream.where((state) => state.ready).firstWhere(test)',
+    ]) {
+      assert.deepEqual(inWidgetTest(`final state = await ${state}; expect(state.runtimeType, LoggedIn);`), flagged, state);
+      assert.deepEqual(inWidgetTest(`await ${state}; expect(find.text('a'), findsOneWidget);`), [], state);
+      assert.deepEqual(inTest(`final state = ${state};`), flagged, state);
+    }
+    for (const stream of ['cubit.stream.cast<LoginState>()', '(cubit.stream)', 'cubit.stream.map((state) => state.first)']) {
+      assert.deepEqual(inTest(`expect(${stream}.isBroadcast, isTrue);`), [], stream);
+      assert.deepEqual(inTest(`final states = ${stream}; expect(states.runtimeType, Stream);`), [], stream);
+      assert.deepEqual(inTest(`final states = ${stream}; expectLater(states, emits(1));`), flagged, stream);
+    }
 
     // The blocTest exemption covers what blocTest reads, not later uses of the same stream.
     const asserted = "test('emits', () { expectLater(states, emits(1)); });";

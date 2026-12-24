@@ -20,6 +20,12 @@ const HOOK_PHASES = {
 const HOOKS = Object.keys(HOOK_PHASES).join('|');
 const OWNERS = 'blocTest|testWidgets|test|group';
 const MAX_PATHS = 2000;
+// Members of Stream that subscribe to it. The remaining methods return another stream.
+const STREAM_READERS = new Set([
+  'any', 'contains', 'drain', 'elementAt', 'every', 'first', 'firstWhere', 'fold', 'forEach', 'isEmpty', 'join', 'last',
+  'lastWhere', 'length', 'listen', 'pipe', 'reduce', 'single', 'singleWhere', 'toList', 'toSet',
+]);
+const STREAM_PROPERTIES = new Set(['hashCode', 'isBroadcast', 'runtimeType', 'toString']);
 
 function normalizePath(path) {
   return path.split(sep).join('/');
@@ -345,62 +351,97 @@ function firstUses(file, declaration, paths) {
   return [...first.values()];
 }
 
-// Reports whether a test or group call has a "skip" argument that is true or a reason.
-// Strings are blank in the masked code, so a reason leaves an empty argument.
-function isSkipped({ code, pairs }, open) {
+// Reads the "skip" argument of a test or group call: true, false, or null when it is not
+// set. Strings are blank in the masked code, so a reason leaves an empty argument.
+function skipArgument({ code, pairs }, open) {
   const end = pairs.get(open) ?? code.length;
-  for (let index = open + 1; index < end; index += 1) {
-    if ('([{'.includes(code[index])) index = pairs.get(index) ?? end;
-    else if (/^[,\s]skip\s*:\s*(?:true\s*)?[,)]/.test(code.slice(index, index + 300))) return true;
+  let start = open + 1;
+  for (let index = start; index <= end; index += 1) {
+    if (index < end && '([{'.includes(code[index])) index = pairs.get(index) ?? end;
+    else if (index === end || code[index] === ',') {
+      const value = code.slice(start, index).match(/^\s*skip\s*:([\s\S]*)$/)?.[1].trim();
+      if (value !== undefined) return value === 'null' ? null : value === '' || value === 'true';
+      start = index + 1;
+    }
+  }
+  return null;
+}
+
+// Reports whether a test or group is skipped. The closest explicit setting wins, so a test
+// with "skip: false" runs in a skipped group.
+function isSkipped(file, path) {
+  for (let level = path.length - 1; level >= 0; level -= 1) {
+    const limit = level > 0 ? containerAt(file, path[level])?.start ?? -1 : -1;
+    // The path ends at the opening parenthesis of the call itself.
+    let call = level === path.length - 1 ? { start: path[level] } : enclosingCall(file, path[level], OWNERS, limit);
+    for (; call; call = enclosingCall(file, call.start, OWNERS, limit)) {
+      // In blocTest, "skip" is a number of states.
+      const isBlocTest = /\bblocTest\s*(?:<[^;(){}]*>)?$/.test(codeBefore(file.code, call.start));
+      const skip = isBlocTest ? null : skipArgument(file, call.start);
+      if (skip !== null) return skip;
+    }
   }
   return false;
 }
 
-function isSkippedPath(file, path) {
-  return path.some((position, level) => {
-    const limit = level > 0 ? containerAt(file, position)?.start ?? -1 : -1;
-    for (let call = enclosingCall(file, position, OWNERS, limit); call; call = enclosingCall(file, call.start, OWNERS, limit)) {
-      if (isSkipped(file, call.start)) return true;
+// Lays out the run in the order of the test runner. Every test has a position, and every
+// group has one where it is entered and one where it is left.
+function timelineOf(file) {
+  if (!file.timeline) {
+    file.timeline = { entries: new Map(), tests: [], end: Infinity };
+    const entries = [...file.code.matchAll(new RegExp(String.raw`\b(${OWNERS})\s*(?:<[^;(){}]*>)?\s*\(`, 'g'))]
+      .flatMap(({ 0: call, 1: name, index }) => pathsTo(file, index + call.length - 1).map((path) => ({ name, path })))
+      .sort((left, right) => comparePaths(left.path, right.path));
+    let position = 0;
+    const open = [];
+    const leave = () => { open.pop().exit = position += 1; };
+    for (const entry of entries) {
+      const { name, path } = entry;
+      while (open.length && !isInside(open.at(-1).call, open.at(-1).path, path)) leave();
+      entry.enter = position += 1;
+      entry.isSkipped = isSkipped(file, path);
+      if (name !== 'group') continue;
+      const start = path.at(-1);
+      entry.call = { level: path.length - 1, start, end: file.pairs.get(start) ?? file.code.length };
+      open.push(entry);
     }
-    return false;
-  });
-}
-
-// Lists the paths of all tests that run, in the order in which they are registered.
-function testsOf(file) {
-  if (!file.tests) {
-    file.tests = [];
-    file.tests = [...file.code.matchAll(/\b(?:blocTest|testWidgets|test)\s*(?:<[^;(){}]*>)?\s*\(/g)]
-      .map(({ 0: call, index }) => index + call.length - 1)
-      .filter((open) => !isSkipped(file, open))
-      .flatMap((open) => pathsTo(file, open))
-      .filter((path) => !isSkippedPath(file, path))
-      .sort(comparePaths);
+    while (open.length) leave();
+    file.timeline = {
+      entries: new Map(entries.map((entry) => [entry.path.join(), entry])),
+      tests: entries.filter(({ name, isSkipped: skipped }) => name !== 'group' && !skipped),
+      end: position + 1,
+    };
   }
-  return file.tests;
+  return file.timeline;
 }
 
-// Returns when the code on a path runs for the first time: before or around which test, at
-// which stage of that test, and how deep its group is nested.
+// Returns when the code on a path runs for the first time: at which position of the run, at
+// which stage of a test, and how deep its group is nested.
 function scheduleOf(file, run) {
   if (!run.schedule) {
     const { hook, owner, path, phase } = run;
     if (phase === PHASE.declaration) run.schedule = [-1];
     else if (phase === PHASE.unknown) run.schedule = [Infinity];
     else {
-      const tests = testsOf(file);
-      const ownerPath = owner && [...path.slice(0, owner.level), owner.start];
-      const inOwner = (test) => !owner || comparePaths(test, ownerPath) === 0 || isInside(owner, path, test);
+      const { entries, tests, end } = timelineOf(file);
+      const entry = owner && entries.get([...path.slice(0, owner.level), owner.start].join());
       // addTearDown runs before the regular teardown of the test or setUpAll that calls it.
       const inSetUpAll = hook?.name === 'addTearDown'
         && callAround(file, [...path.slice(0, hook.level), hook.start], 'setUpAll|setUp|testWidgets|test')?.name === 'setUpAll';
       const name = inSetUpAll ? 'addTearDownAll' : hook?.name;
-      const isLast = name === 'tearDownAll' || inSetUpAll;
-      const index = isLast ? tests.findLastIndex(inOwner) : tests.findIndex(inOwner);
       const stage = ['setUpAll', 'setUp', undefined, 'addTearDown', 'tearDown', 'addTearDownAll', 'tearDownAll'].indexOf(name);
+      let position;
+      if (name?.endsWith('All')) {
+        // These run once for the group, also when each of its tests is skipped.
+        if (entry?.isSkipped) position = Infinity;
+        else if (name === 'setUpAll') position = entry?.enter ?? 0;
+        else position = entry?.exit ?? end;
+      } else {
+        position = tests.find((test) => !owner || test === entry || isInside(owner, path, test.path))?.enter ?? Infinity;
+      }
       const depth = owner ? [owner.level, owner.start] : [-1, -1];
       // Setup runs from outer to inner groups, teardown from inner to outer.
-      run.schedule = [index < 0 ? Infinity : index, stage, ...(stage > 2 ? depth.map((value) => -value) : depth)];
+      run.schedule = [position, stage, ...(stage > 2 ? depth.map((value) => -value) : depth)];
     }
   }
   return run.schedule;
@@ -590,18 +631,33 @@ function expressionBefore(file, position) {
   return match && { path: match[1], typeArgument: match[2], called, start: end - match[0].length };
 }
 
-// Lists the members of a call chain such as ".skip(1).listen(...)".
-function membersAfter({ code, pairs }, position) {
+// Lists the members that are used on the expression between start and end, such as "skip"
+// and "listen" in ".skip(1).listen(...)". Parentheses around the expression are followed.
+function membersAfter({ code, pairs }, start, end) {
   const members = [];
-  const link = /\s*[!?]?\.(\w+)/y;
-  let index = position;
+  const link = /\s*[!?]?\.(\.?)(\w+)(?:<[^;(){}]*>(?=\s*\())?/y;
+  const cast = /\s*[!?]?\s+as\s+[\w.]+(?:<[^;(){}]*>)?\??/y;
+  let index = end;
   while (index < code.length) {
     link.lastIndex = index;
     const match = link.exec(code);
-    if (!match) break;
-    members.push(match[1]);
-    index = link.lastIndex;
-    if (code[index] === '(') index = (pairs.get(index) ?? code.length) + 1;
+    if (match) {
+      members.push({ name: match[2], isCascade: match[1] === '.' });
+      index = link.lastIndex;
+      if (code[index] === '(') index = (pairs.get(index) ?? code.length) + 1;
+      continue;
+    }
+    cast.lastIndex = index;
+    if (cast.test(code)) {
+      index = cast.lastIndex;
+      continue;
+    }
+    const close = index + code.slice(index, index + 300).match(/^[\s!]*/)[0].length;
+    const open = code[close] === ')' ? pairs.get(close) : undefined;
+    if (open === undefined || open >= start || !/^[\s(]*(?:await\b[\s(]*)?$/.test(code.slice(open + 1, start))) break;
+    const callee = codeBefore(code, open);
+    if (/[\w>]$/.test(callee) && !/\b(?:await|return)$/.test(callee)) break;
+    index = close + 1;
   }
   return members;
 }
@@ -611,18 +667,17 @@ function membersAfter({ code, pairs }, position) {
 // call path on which the expression runs. isStream is false once a variable holds a state.
 function isReadManually(file, start, end, path, seen, isStream = true) {
   const { code } = file;
-  const members = membersAfter(file, end);
-  const reader = members.findIndex((member) => /^(?:listen|toList|elementAt|(?:first|last|single)(?:Where)?)$/.test(member));
+  // The first member that does not return another stream decides what the expression yields.
+  const result = isStream ? membersAfter(file, start, end).find(({ name }) => STREAM_READERS.has(name) || STREAM_PROPERTIES.has(name)) : null;
   // Properties of the stream itself say nothing about the states that it emits.
-  const property = members.findIndex((member) => /^(?:isBroadcast|hashCode|runtimeType)$/.test(member));
-  if (isStream && property >= 0 && (reader < 0 || property < reader)) return false;
+  if (result && STREAM_PROPERTIES.has(result.name)) return false;
   const testKind = callAround(file, path, 'blocTest|testWidgets|test')?.name;
   const before = codeBefore(code, start);
   if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)
     && testKind !== 'blocTest') return true;
   // Code in blocTest may read the stream, and a widget test may wait for a state without asserting it.
   const mayWait = testKind === 'blocTest' || testKind === 'testWidgets' || (!testKind && file.widgetOnly);
-  if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || reader >= 0)) return true;
+  if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || result)) return true;
 
   const alias = before.match(/\b(\w+)\s*=\s*(?:await\b\s*)?(?:\(\s*)*$/);
   if (!alias) return false;
@@ -639,7 +694,7 @@ function isReadManually(file, start, end, path, seen, isStream = true) {
   if (!write || seen.has(write)) return false;
   seen.add(write);
   return (readsOf(file, name, declaration).get(write) ?? [])
-    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen, isStream && reader < 0));
+    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen, isStream && (!result || result.isCascade)));
 }
 
 // Finds a manual assertion on a Bloc/Cubit stream outside blocTest, such as
