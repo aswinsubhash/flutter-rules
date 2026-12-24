@@ -40,14 +40,17 @@ Claude Code is optional. Install its integration explicitly when needed:
 npx @aswinsubhash/flutter-rules@latest install claude
 ```
 
-Preview an installation without changing anything:
+Preview an installation without installing or removing anything. The preview still
+runs read-only checks with the Skills CLI and, when they are installed, the Codex
+and Claude Code CLIs:
 
 ```bash
 npx @aswinsubhash/flutter-rules@latest install --dry-run
 ```
 
-The installer checks that the installed skill matches the content published in
-this npm package and stops when it differs.
+After installing, the installer verifies that the skill matches the content
+published in this npm package and fails when it differs. Local edits to an
+installed skill are replaced, with a warning that names the changed files.
 
 Installation uses the [Skills CLI](https://www.npmjs.com/package/skills), which
 sends an install event to its own service, including the skill name, source

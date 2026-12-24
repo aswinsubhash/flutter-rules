@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { skillFiles } from '../lib/skill-inspector.mjs';
 
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const result = spawnSync(npmCommand, ['pack', '--dry-run', '--json'], {
@@ -46,6 +47,9 @@ const required = [
   'README.md',
   'LICENSE',
 ];
+
+// The installer compares the installed skill with this package, so no skill file may be left out.
+for (const file of skillFiles('src/flutter-rules')) required.push(`src/flutter-rules/${file}`);
 
 for (const file of required) assert.ok(files.includes(file), `Package is missing ${file}`);
 
