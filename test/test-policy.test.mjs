@@ -223,11 +223,16 @@ test('--base validates committed tests and an empty change set is not reported a
     commitAll(root, 'flat test');
 
     const output = [];
-    const capture = { log: (message) => output.push(message), error: (message) => output.push(message) };
+    const errors = [];
+    const capture = {
+      log: (message) => output.push(message),
+      error: (message) => { errors.push(message); output.push(message); },
+    };
     assert.equal(run(['--project', root], capture), 2);
     assert.match(output.at(-1), /nothing was validated/);
     assert.equal(run(['--project', root, '--json'], capture), 2);
     assert.equal(JSON.parse(output.at(-1)).validated, false);
+    assert.deepEqual(errors, []);
     assert.throws(() => run(['--project', root, '--file', 'test/missing_test.dart'], capture), /Test file not found/);
     assert.doesNotMatch(output.at(-1), /passed/);
 
@@ -284,6 +289,9 @@ test('one blocTest does not cover undocumented manual Bloc stream assertions', (
       'late final sut;\n setUp(() { sut = LoginCubit(); });\n await expectLater(sut.stream, emits(1));',
       'void check(LoginCubit sut) { expectLater(sut.stream, emits(1)); }',
       'void check({required LoginCubit sut}) => expectLater(sut.stream, emits(1));',
+      'final sut = LoginCubit();\n final states = sut.stream;\n expectLater(states, emits(1));',
+      'final Stream<int> states = bloc.stream.skip(1);\n final later = states.map((e) => e);\n await later.first;',
+      'late Stream<int> states;\n setUp(() { states = bloc.stream; });\n states.listen(print);',
     ]) assert.deepEqual(codes(source(manual)), ['BLOC_TEST_MANUAL'], manual);
 
     for (const other of [
@@ -295,6 +303,9 @@ test('one blocTest does not cover undocumented manual Bloc stream assertions', (
       'final sut = LoginBloc().repository;\n await expectLater(sut.stream, emits(1));',
       'when(() => bloc.stream).thenAnswer((_) => const Stream.empty());',
       'void check(FakeRepository sut) { expectLater(sut.stream, emits(1)); }',
+      'final sut = FakeRepository();\n final states = sut.stream;\n expectLater(states, emits(1));',
+      'final states = bloc.stream;\n provide(states);',
+      'void other() { final states = repository.stream; expectLater(states, emits(1)); }\n final states = bloc.stream;',
     ]) assert.deepEqual(codes(source(other)), [], other);
     assert.deepEqual(codes(source('expect(LoginBloc().state, LoginInitial());')), []);
     assert.deepEqual(codes(source(
@@ -317,6 +328,23 @@ test('a subject type comes from the declaration visible at the assertion', () =>
     assert.deepEqual(codes(repository + cubit), []);
     assert.deepEqual(codes(`  late LoginCubit sut;\n${repository}`), []);
     assert.deepEqual(codes(`  late LoginCubit sut;\n${repository}  test('cubit', () async { await expectLater(sut.stream, emits(1)); });\n`), ['BLOC_TEST_MANUAL']);
+  });
+});
+
+test('widget tests beside a blocTest may wait for a state but not assert it', () => {
+  withProject({ blocTest: true }, (root) => {
+    write(root, blocProduction, 'class LoginBloc {}\n');
+    const codes = (tests) => {
+      write(root, blocTestPath, `${blocImport}import 'package:bloc_test/bloc_test.dart';\nvoid main() {\n  blocTest<LoginBloc, LoginState>('loads', build: () => LoginBloc());\n${tests}\n}\n`);
+      return validate(root, [blocTestPath]).errors.map(({ code }) => code);
+    };
+    const wait = 'await cubit.stream.first; await tester.pump(); expect(find.text("Logged in"), findsOneWidget);';
+    assert.deepEqual(codes(`testWidgets('renders', (tester) async { ${wait} });\ntest('other', () {});`), []);
+    assert.deepEqual(codes(`test('waits', () async { ${wait} });`), ['BLOC_TEST_MANUAL']);
+    for (const assertion of [
+      'expect(await cubit.stream.first, LoggedIn());',
+      'final states = cubit.stream; await expectLater(states, emits(1));',
+    ]) assert.deepEqual(codes(`testWidgets('asserts', (tester) async { ${assertion} });`), ['BLOC_TEST_MANUAL'], assertion);
   });
 });
 

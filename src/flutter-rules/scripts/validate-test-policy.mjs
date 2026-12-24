@@ -139,7 +139,9 @@ function parseSource(source) {
     enclosing[index] = open.at(-1) ?? -1;
     if ('([{'.includes(code[index])) open.push(index);
   }
-  return { code, pairs, enclosing, declarations: new Map() };
+  const hasPlainTest = /(^|[^A-Za-z])test\s*\(/m.test(code);
+  const widgetOnly = /\btestWidgets\s*\(/.test(code) && !hasPlainTest;
+  return { code, pairs, enclosing, hasPlainTest, widgetOnly, declarations: new Map() };
 }
 
 // Returns the code that ends at the position, without trailing whitespace. The length is
@@ -263,22 +265,55 @@ function readsStream({ code, pairs }, position) {
   return false;
 }
 
+// Names the test function whose call contains the position, or null outside of tests.
+function enclosingTest({ code, enclosing }, position) {
+  for (let start = enclosing[position]; start >= 0; start = enclosing[start]) {
+    if (code[start] !== '(') continue;
+    const match = codeBefore(code, start).match(/\b(blocTest|testWidgets|test)\s*(?:<[^;(){}]*>)?$/);
+    if (match) return match[1];
+  }
+  return null;
+}
+
+// Reports whether the stream expression between start and end is asserted or read by hand,
+// directly or through a variable that it is assigned to.
+function isReadManually(file, start, end, seen) {
+  const { code } = file;
+  const testKind = enclosingTest(file, start);
+  if (testKind === 'blocTest') return false;
+  const before = codeBefore(code, start);
+  if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)) return true;
+  // A widget test may wait for a state without asserting it.
+  const mayWait = testKind === 'testWidgets' || (testKind === null && file.widgetOnly);
+  if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || readsStream(file, end))) return true;
+
+  const alias = before.match(/\b(\w+)\s*=$/);
+  if (!alias) return false;
+  const [, name] = alias;
+  const assignment = code.slice(0, start).trimEnd().length - alias[0].length;
+  const declaration = visibleDeclaration(file, name, assignment);
+  if (!declaration || seen.has(declaration)) return false;
+  seen.add(declaration);
+  const scopeStart = Math.max(0, declaration.scope[0]);
+  return [...code.slice(scopeStart, declaration.scope[1]).matchAll(new RegExp(String.raw`(?<![\w.])${name}\b`, 'g'))]
+    .map(({ index }) => scopeStart + index)
+    .some((index) => index !== assignment
+      && visibleDeclaration(file, name, index) === declaration
+      && isReadManually(file, index, index + name.length, seen));
+}
+
 // Finds a manual assertion on a Bloc/Cubit stream outside blocTest, such as
 // expectLater(sut.stream, ...), await bloc!.stream.first or bloc.stream.listen(...).
 // Streams of other subjects, such as a fake repository, are not transitions, and
 // neither is stubbing a mock with when(() => bloc.stream).
-function assertsBlocStream(file, { assertionsOnly = false } = {}) {
-  const { code, pairs } = file;
-  const blocTests = [...code.matchAll(/\bblocTest\s*(?:<[^;(){}]*>)?\s*\(/g)]
-    .map(({ 0: call, index }) => [index, pairs.get(index + call.length - 1) ?? code.length]);
-  return [...code.matchAll(/\.stream\b/g)].some(({ 0: member, index }) => {
-    if (blocTests.some(([start, end]) => index > start && index < end)) return false;
+function assertsBlocStream(file) {
+  // Each variable needs one check, however often a stream is assigned to it.
+  const seen = new Set();
+  return [...file.code.matchAll(/\.stream\b/g)].some(({ 0: member, index }) => {
     const subject = expressionBefore(file, index);
-    if (!subject) return false;
-    const before = codeBefore(code, subject.start);
-    const asserted = /\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before);
-    const consumed = /\bawait\b\s*(?:\(\s*)*$/.test(before) || readsStream(file, index + member.length);
-    return (asserted || (consumed && !assertionsOnly)) && isBlocExpression(file, subject, index);
+    return subject
+      && isBlocExpression(file, subject, index)
+      && isReadManually(file, subject.start, index + member.length, seen);
   });
 }
 
@@ -290,11 +325,9 @@ function assertsBlocState(file) {
 
 function isTransitionTest(testPath, file) {
   if (/\bblocTest\s*</.test(file.code)) return true;
-  const hasPlainTest = /(^|[^A-Za-z])test\s*\(/m.test(file.code);
-  const widgetOnly = /\btestWidgets\s*\(/.test(file.code) && !hasPlainTest;
-  if (assertsBlocStream(file, { assertionsOnly: widgetOnly })) return true;
-  if (widgetOnly) return false;
-  return /_(?:bloc|cubit)_test\.dart$/.test(testPath) || (hasPlainTest && assertsBlocState(file));
+  if (assertsBlocStream(file)) return true;
+  if (file.widgetOnly) return false;
+  return /_(?:bloc|cubit)_test\.dart$/.test(testPath) || (file.hasPlainTest && assertsBlocState(file));
 }
 
 function typedBlocTest(source) {
@@ -445,7 +478,7 @@ export function run(argv = process.argv.slice(2), { log = console.log, error = c
   const result = validateTestPolicy(options);
   const output = options.json ? JSON.stringify(result, null, 2) : formatResult(result);
   const exitCode = result.errors.length ? 1 : result.validated ? 0 : NOTHING_VALIDATED_EXIT_CODE;
-  (exitCode ? error : log)(output);
+  (exitCode === 1 ? error : log)(output);
   return exitCode;
 }
 
