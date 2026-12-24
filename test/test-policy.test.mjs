@@ -360,6 +360,7 @@ test('a shared fixture has the value that reaches each test', () => {
       return validate(root, [blocTestPath]).errors.map(({ code }) => code);
     };
     const flagged = ['BLOC_TEST_MANUAL'];
+    const inTest = (body) => codes(`test('a', () { ${body} });`);
     const asserts = "test('emits', () { expectLater(states, emits(1)); });";
     const waits = "testWidgets('renders', (tester) async { await states.first; });";
     const group = (setup, tests) => `group('g', () { setUp(() { ${setup} }); ${tests} });\n`;
@@ -446,8 +447,35 @@ test('a shared fixture has the value that reaches each test', () => {
     // A file-level tearDown also runs after the blocTest above, before test a.
     assert.deepEqual(lazy(shareds, `${tearDown(repository)}test('a', () { ${cubit} expectLater(captured, emits(1)); });`), []);
 
-    // The blocTest exemption covers what blocTest reads, not later uses of the same stream.
+    // Skipped tests and groups never run, so they cannot be the first use.
+    const active = nested(cubit);
+    const eager = `var states = repository.stream; ${derived}`;
+    for (const skipped of [
+      "group('s', () { test('s', () { use(captured); }, skip: true); });",
+      "test('s', () { use(captured); }, skip: 'flaky, see issue');",
+      "group('s', () { setUp(() { use(captured); }); test('s', () {}); }, skip: true);",
+      "void tests() { test('s', () { use(captured); }); }\ngroup('s', tests, skip: 'later');",
+    ]) assert.deepEqual(lazy(eager, `${skipped}\n${active}`), flagged, skipped);
+    for (const running of ['skip: false', 'timeout: skip(1)', 'tags: x']) {
+      assert.deepEqual(lazy(eager, `test('s', () { use(captured); }, ${running});\n${active}`), [], running);
+    }
+
+    // Callbacks from addTearDown run before regular tearDown callbacks.
+    const cleanup = (body, regular) => `setUp(() { ${body} addTearDown(() { use(captured); }); });\ntearDown(() { ${regular} use(captured); });\n`;
+    assert.deepEqual(lazy(shareds, cleanup(cubit, repository) + assertsCaptured), flagged);
+    assert.deepEqual(lazy(shareds, cleanup(repository, cubit) + assertsCaptured), []);
+    const cleanupAll = "setUpAll(() { addTearDown(() { use(captured); }); });\n";
+    assert.deepEqual(lazy(shareds, `${cleanupAll}${setUp(`${cubit} use(captured);`)}${assertsCaptured}`), flagged);
+
     const verify = (body) => `blocTest<LoginBloc, LoginState>('v', build: () => LoginBloc(), verify: (_) { ${body} });\n`;
+    // Properties of the stream itself are not transitions, properties of a state are.
+    const broadcast = "test('a', () { expect(isBroadcast, isTrue); });";
+    assert.deepEqual(lazy('final isBroadcast = cubit.stream.isBroadcast;', verify('use(isBroadcast);') + broadcast), []);
+    assert.deepEqual(inTest('expect(cubit.stream.isBroadcast, isTrue);'), []);
+    assert.deepEqual(inTest('final states = cubit.stream; expect(states.isBroadcast, isTrue);'), []);
+    assert.deepEqual(codes("testWidgets('a', (tester) async { final state = await cubit.stream.first; expect(state.runtimeType, LoggedIn); });"), flagged);
+
+    // The blocTest exemption covers what blocTest reads, not later uses of the same stream.
     const asserted = "test('emits', () { expectLater(states, emits(1)); });";
     assert.deepEqual(lazy('final states = cubit.stream;', verify('use(states.isBroadcast);') + asserted), flagged);
     assert.deepEqual(lazy('final states = cubit.stream;', verify('expectLater(states, emits(1)); states.listen(use);')), []);
@@ -474,7 +502,6 @@ test('a shared fixture has the value that reaches each test', () => {
     assert.deepEqual(codes("void check(Stream<int> states) { fixture.states = cubit.stream; expectLater(states, emits(1)); }\ntest('a', () { check(repository.stream); });"), []);
 
     // A value that is derived from the stream still counts as the stream.
-    const inTest = (body) => codes(`test('a', () { ${body} });`);
     assert.deepEqual(inTest('var states = cubit.stream; states = states.skip(1); expectLater(states, emits(1));'), flagged);
     assert.deepEqual(inTest('var states = cubit.stream; states = repository.stream; expectLater(states, emits(1));'), []);
     assert.deepEqual(codes(`${fixture}${setUp(cubit)}${setUp('states = states.skip(1);')}${asserts}`), flagged);

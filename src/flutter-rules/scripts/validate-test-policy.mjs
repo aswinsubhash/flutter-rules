@@ -345,12 +345,36 @@ function firstUses(file, declaration, paths) {
   return [...first.values()];
 }
 
-// Lists the paths of all test calls in the order in which they are registered.
+// Reports whether a test or group call has a "skip" argument that is true or a reason.
+// Strings are blank in the masked code, so a reason leaves an empty argument.
+function isSkipped({ code, pairs }, open) {
+  const end = pairs.get(open) ?? code.length;
+  for (let index = open + 1; index < end; index += 1) {
+    if ('([{'.includes(code[index])) index = pairs.get(index) ?? end;
+    else if (/^[,\s]skip\s*:\s*(?:true\s*)?[,)]/.test(code.slice(index, index + 300))) return true;
+  }
+  return false;
+}
+
+function isSkippedPath(file, path) {
+  return path.some((position, level) => {
+    const limit = level > 0 ? containerAt(file, position)?.start ?? -1 : -1;
+    for (let call = enclosingCall(file, position, OWNERS, limit); call; call = enclosingCall(file, call.start, OWNERS, limit)) {
+      if (isSkipped(file, call.start)) return true;
+    }
+    return false;
+  });
+}
+
+// Lists the paths of all tests that run, in the order in which they are registered.
 function testsOf(file) {
   if (!file.tests) {
     file.tests = [];
     file.tests = [...file.code.matchAll(/\b(?:blocTest|testWidgets|test)\s*(?:<[^;(){}]*>)?\s*\(/g)]
-      .flatMap(({ 0: call, index }) => pathsTo(file, index + call.length - 1))
+      .map(({ 0: call, index }) => index + call.length - 1)
+      .filter((open) => !isSkipped(file, open))
+      .flatMap((open) => pathsTo(file, open))
+      .filter((path) => !isSkippedPath(file, path))
       .sort(comparePaths);
   }
   return file.tests;
@@ -367,10 +391,13 @@ function scheduleOf(file, run) {
       const tests = testsOf(file);
       const ownerPath = owner && [...path.slice(0, owner.level), owner.start];
       const inOwner = (test) => !owner || comparePaths(test, ownerPath) === 0 || isInside(owner, path, test);
-      const isLast = hook?.name === 'tearDownAll';
+      // addTearDown runs before the regular teardown of the test or setUpAll that calls it.
+      const inSetUpAll = hook?.name === 'addTearDown'
+        && callAround(file, [...path.slice(0, hook.level), hook.start], 'setUpAll|setUp|testWidgets|test')?.name === 'setUpAll';
+      const name = inSetUpAll ? 'addTearDownAll' : hook?.name;
+      const isLast = name === 'tearDownAll' || inSetUpAll;
       const index = isLast ? tests.findLastIndex(inOwner) : tests.findIndex(inOwner);
-      const stage = ['setUpAll', 'setUp', undefined, 'tearDown', 'tearDownAll']
-        .indexOf(hook?.name === 'addTearDown' ? 'tearDown' : hook?.name);
+      const stage = ['setUpAll', 'setUp', undefined, 'addTearDown', 'tearDown', 'addTearDownAll', 'tearDownAll'].indexOf(name);
       const depth = owner ? [owner.level, owner.start] : [-1, -1];
       // Setup runs from outer to inner groups, teardown from inner to outer.
       run.schedule = [index < 0 ? Infinity : index, stage, ...(stage > 2 ? depth.map((value) => -value) : depth)];
@@ -563,33 +590,39 @@ function expressionBefore(file, position) {
   return match && { path: match[1], typeArgument: match[2], called, start: end - match[0].length };
 }
 
-// Walks a call chain such as ".skip(1).listen(...)" and reports whether it reads the stream.
-function readsStream({ code, pairs }, position) {
+// Lists the members of a call chain such as ".skip(1).listen(...)".
+function membersAfter({ code, pairs }, position) {
+  const members = [];
   const link = /\s*[!?]?\.(\w+)/y;
   let index = position;
   while (index < code.length) {
     link.lastIndex = index;
     const match = link.exec(code);
-    if (!match) return false;
-    if (/^(?:listen|toList|elementAt|(?:first|last|single)(?:Where)?)$/.test(match[1])) return true;
+    if (!match) break;
+    members.push(match[1]);
     index = link.lastIndex;
     if (code[index] === '(') index = (pairs.get(index) ?? code.length) + 1;
   }
-  return false;
+  return members;
 }
 
 // Reports whether the stream expression between start and end is asserted or read by hand,
 // directly or through a variable that holds the stream or an awaited state. The path is the
-// call path on which the expression runs.
-function isReadManually(file, start, end, path, seen) {
+// call path on which the expression runs. isStream is false once a variable holds a state.
+function isReadManually(file, start, end, path, seen, isStream = true) {
   const { code } = file;
+  const members = membersAfter(file, end);
+  const reader = members.findIndex((member) => /^(?:listen|toList|elementAt|(?:first|last|single)(?:Where)?)$/.test(member));
+  // Properties of the stream itself say nothing about the states that it emits.
+  const property = members.findIndex((member) => /^(?:isBroadcast|hashCode|runtimeType)$/.test(member));
+  if (isStream && property >= 0 && (reader < 0 || property < reader)) return false;
   const testKind = callAround(file, path, 'blocTest|testWidgets|test')?.name;
   const before = codeBefore(code, start);
   if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)
     && testKind !== 'blocTest') return true;
   // Code in blocTest may read the stream, and a widget test may wait for a state without asserting it.
   const mayWait = testKind === 'blocTest' || testKind === 'testWidgets' || (!testKind && file.widgetOnly);
-  if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || readsStream(file, end))) return true;
+  if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || reader >= 0)) return true;
 
   const alias = before.match(/\b(\w+)\s*=\s*(?:await\b\s*)?(?:\(\s*)*$/);
   if (!alias) return false;
@@ -606,7 +639,7 @@ function isReadManually(file, start, end, path, seen) {
   if (!write || seen.has(write)) return false;
   seen.add(write);
   return (readsOf(file, name, declaration).get(write) ?? [])
-    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen));
+    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen, isStream && reader < 0));
 }
 
 // Finds a manual assertion on a Bloc/Cubit stream outside blocTest, such as
