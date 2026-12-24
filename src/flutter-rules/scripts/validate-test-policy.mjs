@@ -316,11 +316,77 @@ function pathsTo(file, position) {
     container.visiting = true;
     const paths = usesOf(file, container).flatMap((index) => pathsTo(file, index)).slice(0, MAX_PATHS);
     container.visiting = false;
-    container.paths = container.lazy
-      ? paths.sort((left, right) => runOf(file, left).phase - runOf(file, right).phase || comparePaths(left, right)).slice(0, 1)
-      : paths;
+    container.paths = container.lazy ? firstUses(file, container.declaration, paths) : paths;
   }
   return container.paths.length ? container.paths.map((path) => [...path, position]) : [[position]];
+}
+
+// Identifies the call of the function that declares a variable. Each call has its own
+// variable; one that is declared outside of a named function exists once.
+function invocationOf(file, declaration, path) {
+  if (declaration.home === undefined) {
+    declaration.home = containersOf(file)
+      .filter(({ lazy, start, end }) => !lazy && start < declaration.index && end > declaration.index)
+      .reduce((inner, container) => (inner && inner.start > container.start ? inner : container), null);
+  }
+  const { home } = declaration;
+  const level = home ? path.findIndex((position) => position > home.start && position < home.end) : 0;
+  return path.slice(0, Math.max(0, level)).join();
+}
+
+// Keeps the path that runs first for every call of the function that declares the variable.
+function firstUses(file, declaration, paths) {
+  const first = new Map();
+  for (const path of paths) {
+    const invocation = invocationOf(file, declaration, path);
+    const current = first.get(invocation);
+    if (!current || compareRuns(file, path, current) < 0) first.set(invocation, path);
+  }
+  return [...first.values()];
+}
+
+// Lists the paths of all test calls in the order in which they are registered.
+function testsOf(file) {
+  if (!file.tests) {
+    file.tests = [];
+    file.tests = [...file.code.matchAll(/\b(?:blocTest|testWidgets|test)\s*(?:<[^;(){}]*>)?\s*\(/g)]
+      .flatMap(({ 0: call, index }) => pathsTo(file, index + call.length - 1))
+      .sort(comparePaths);
+  }
+  return file.tests;
+}
+
+// Returns when the code on a path runs for the first time: before or around which test, at
+// which stage of that test, and how deep its group is nested.
+function scheduleOf(file, run) {
+  if (!run.schedule) {
+    const { hook, owner, path, phase } = run;
+    if (phase === PHASE.declaration) run.schedule = [-1];
+    else if (phase === PHASE.unknown) run.schedule = [Infinity];
+    else {
+      const tests = testsOf(file);
+      const ownerPath = owner && [...path.slice(0, owner.level), owner.start];
+      const inOwner = (test) => !owner || comparePaths(test, ownerPath) === 0 || isInside(owner, path, test);
+      const isLast = hook?.name === 'tearDownAll';
+      const index = isLast ? tests.findLastIndex(inOwner) : tests.findIndex(inOwner);
+      const stage = ['setUpAll', 'setUp', undefined, 'tearDown', 'tearDownAll']
+        .indexOf(hook?.name === 'addTearDown' ? 'tearDown' : hook?.name);
+      const depth = owner ? [owner.level, owner.start] : [-1, -1];
+      // Setup runs from outer to inner groups, teardown from inner to outer.
+      run.schedule = [index < 0 ? Infinity : index, stage, ...(stage > 2 ? depth.map((value) => -value) : depth)];
+    }
+  }
+  return run.schedule;
+}
+
+function compareRuns(file, left, right) {
+  const [first, second] = [runOf(file, left), runOf(file, right)];
+  const [before, after] = [scheduleOf(file, first), scheduleOf(file, second)];
+  const level = before.findIndex((value, index) => value !== after[index]);
+  if (level >= 0) return before[level] - (after[level] ?? -1);
+  // Teardown callbacks run in reverse order of registration.
+  const isReversed = before[1] > 2 && first.hook.start !== second.hook.start;
+  return isReversed ? comparePaths(right, left) : comparePaths(left, right);
 }
 
 function comparePaths(left, right) {
@@ -378,7 +444,10 @@ function assignmentsOf(file, name, declaration) {
       .filter((index) => visibleDeclaration(file, name, index) === declaration)
       .flatMap((index) => {
         const lazy = containersOf(file).find((container) => container.lazy && container.index === index);
-        if (lazy) return [{ index, path: pathsTo(file, index + 1)[0], phase: PHASE.initial }];
+        if (lazy) {
+          return pathsTo(file, index + 1).map((path) =>
+            ({ index, path, phase: PHASE.initial, invocation: invocationOf(file, declaration, path) }));
+        }
         return pathsTo(file, index).map((path) => ({ index, ...runOf(file, path) }));
       });
   }
@@ -392,7 +461,9 @@ function reachingAssignment(file, name, declaration, path) {
   const read = runOf(file, path);
   const readPhase = [PHASE.tearDown, PHASE.unknown].includes(read.phase) ? PHASE.test : read.phase;
   const phaseOf = (write) => {
-    if (write.phase === PHASE.initial) return PHASE.initial;
+    if (write.phase === PHASE.initial) {
+      return write.invocation === invocationOf(file, declaration, path) ? PHASE.initial : null;
+    }
     const runsBefore = finishesBefore(file, write.path, path);
     const sameHook = write.hook && write.hook.start === read.hook?.start && isInside(write.hook, write.path, path);
     if (sameHook || (write.unused && write.unused === read.unused)) return runsBefore ? PHASE.test : null;
@@ -513,11 +584,11 @@ function readsStream({ code, pairs }, position) {
 function isReadManually(file, start, end, path, seen) {
   const { code } = file;
   const testKind = callAround(file, path, 'blocTest|testWidgets|test')?.name;
-  if (testKind === 'blocTest') return false;
   const before = codeBefore(code, start);
-  if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)) return true;
-  // A widget test may wait for a state without asserting it.
-  const mayWait = testKind === 'testWidgets' || (!testKind && file.widgetOnly);
+  if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)
+    && testKind !== 'blocTest') return true;
+  // Code in blocTest may read the stream, and a widget test may wait for a state without asserting it.
+  const mayWait = testKind === 'blocTest' || testKind === 'testWidgets' || (!testKind && file.widgetOnly);
   if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || readsStream(file, end))) return true;
 
   const alias = before.match(/\b(\w+)\s*=\s*(?:await\b\s*)?(?:\(\s*)*$/);
@@ -529,7 +600,9 @@ function isReadManually(file, start, end, path, seen) {
   // A write to a property, such as fixture.states, has no tracked assignment.
   const caller = path.slice(0, -1).join();
   const write = assignmentsOf(file, name, declaration).find((candidate) => candidate.index === assignment
-    && (candidate.phase === PHASE.initial || candidate.path.slice(0, -1).join() === caller));
+    && (candidate.phase === PHASE.initial
+      ? candidate.invocation === invocationOf(file, declaration, path)
+      : candidate.path.slice(0, -1).join() === caller));
   if (!write || seen.has(write)) return false;
   seen.add(write);
   return (readsOf(file, name, declaration).get(write) ?? [])

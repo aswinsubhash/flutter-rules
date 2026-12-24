@@ -424,6 +424,35 @@ test('a shared fixture has the value that reaches each test', () => {
     assert.deepEqual(lazy(`var states = cubit.stream; ${derived}`, assertsCaptured), flagged);
     assert.deepEqual(codes(`var states = repository.stream;\nlate final captured = states.skip(1);\n${setUp(cubit)}${assertsCaptured}`), flagged);
 
+    // Each call of a helper has its own late variable.
+    const lateHelper = `${fixture}void check() { late final captured = states.skip(1); expectLater(captured, emits(1)); }\n`;
+    const calls = (body) => `test('a', () { ${body} check(); });\n`;
+    assert.deepEqual(codes(lateHelper + calls(repository) + calls(cubit)), flagged);
+    assert.deepEqual(codes(lateHelper + calls(cubit) + calls(repository)), flagged);
+    assert.deepEqual(codes(lateHelper + calls(repository) + calls(repository)), []);
+    assert.deepEqual(codes(`${lateHelper}test('a', () { ${repository} check(); ${cubit} check(); });`), flagged);
+
+    // The first use follows the order in which the test runner calls the callbacks.
+    const shareds = `late Stream<int> states; ${derived}`;
+    const nested = (inner) => `group('g', () { ${setUp(`${inner} use(captured);`)}${assertsCaptured} });\n`;
+    assert.deepEqual(lazy(shareds, nested(repository) + setUp(`${cubit} use(captured);`)), flagged);
+    assert.deepEqual(lazy(shareds, nested(cubit) + setUp(`${repository} use(captured);`)), []);
+    const tearDown = (body) => `tearDown(() { ${body} use(captured); });\n`;
+    assert.deepEqual(lazy(shareds, `group('g', () { ${tearDown(repository)}test('a', () { ${cubit} expectLater(captured, emits(1)); }); });`), flagged);
+    assert.deepEqual(lazy(shareds, `group('g', () { ${tearDown(cubit)}test('a', () { ${repository} expectLater(captured, emits(1)); }); });`), []);
+    assert.deepEqual(lazy(shareds, `test('a', () { ${cubit} expectLater(captured, emits(1)); });\n${nested(repository)}`), flagged);
+    assert.deepEqual(lazy(shareds, `test('a', () { ${repository} use(captured); });\n${nested(cubit)}`), []);
+
+    // A file-level tearDown also runs after the blocTest above, before test a.
+    assert.deepEqual(lazy(shareds, `${tearDown(repository)}test('a', () { ${cubit} expectLater(captured, emits(1)); });`), []);
+
+    // The blocTest exemption covers what blocTest reads, not later uses of the same stream.
+    const verify = (body) => `blocTest<LoginBloc, LoginState>('v', build: () => LoginBloc(), verify: (_) { ${body} });\n`;
+    const asserted = "test('emits', () { expectLater(states, emits(1)); });";
+    assert.deepEqual(lazy('final states = cubit.stream;', verify('use(states.isBroadcast);') + asserted), flagged);
+    assert.deepEqual(lazy('final states = cubit.stream;', verify('expectLater(states, emits(1)); states.listen(use);')), []);
+    assert.deepEqual(codes(verify('final own = cubit.stream; expectLater(own, emits(1));')), []);
+
     // Group bodies run before every test, so their writes reach tests outside the group.
     const useCubit = `var states = repository.stream;\nvoid useCubit() { ${cubit} }\n`;
     assert.deepEqual(codes(`${useCubit}group('g', () { useCubit(); });\n${asserts}`), flagged);
