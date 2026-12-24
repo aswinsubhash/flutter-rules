@@ -224,8 +224,11 @@ test('--base validates committed tests and an empty change set is not reported a
 
     const output = [];
     const capture = { log: (message) => output.push(message), error: (message) => output.push(message) };
-    assert.equal(run(['--project', root], capture), 0);
+    assert.equal(run(['--project', root], capture), 2);
     assert.match(output.at(-1), /nothing was validated/);
+    assert.equal(run(['--project', root, '--json'], capture), 2);
+    assert.equal(JSON.parse(output.at(-1)).validated, false);
+    assert.throws(() => run(['--project', root, '--file', 'test/missing_test.dart'], capture), /Test file not found/);
     assert.doesNotMatch(output.at(-1), /passed/);
 
     assert.equal(run(['--project', root, '--base', base], capture), 1);
@@ -272,6 +275,15 @@ test('one blocTest does not cover undocumented manual Bloc stream assertions', (
       'LoginBloc buildSut() => create();\n final sut = buildSut();\n await expectLater(sut.stream, emits(1));',
       'final sut = getIt<LoginCubit>();\n await expectLater(sut.stream, emits(1));',
       'await expectLater(context.read<LoginBloc>().stream, emits(1));',
+      'await expectLater(bloc!.stream, emits(1));',
+      'await expectLater((bloc).stream, emits(1));',
+      'await expectLater((await openBloc()).stream, emits(1));',
+      'expect(await bloc.stream.first, 1);',
+      'final states = [];\n bloc.stream.skip(1).listen(states.add);',
+      'final future = bloc.stream.take(2).toList();',
+      'late final sut;\n setUp(() { sut = LoginCubit(); });\n await expectLater(sut.stream, emits(1));',
+      'void check(LoginCubit sut) { expectLater(sut.stream, emits(1)); }',
+      'void check({required LoginCubit sut}) => expectLater(sut.stream, emits(1));',
     ]) assert.deepEqual(codes(source(manual)), ['BLOC_TEST_MANUAL'], manual);
 
     for (const other of [
@@ -279,12 +291,51 @@ test('one blocTest does not cover undocumented manual Bloc stream assertions', (
       'await expectLater(mockBlocRepository.stream, emits(1));',
       'final bloc = FakeBlocRepository();\n await expectLater(bloc.stream, emits(1));',
       'final sut = SessionService();\n // LoginCubit sut\n await expectLater(sut.stream, emits(1));',
+      "final sut = SessionService();\n log('LoginCubit sut }');\n await expectLater(sut.stream, emits(1));",
+      'final sut = LoginBloc().repository;\n await expectLater(sut.stream, emits(1));',
+      'when(() => bloc.stream).thenAnswer((_) => const Stream.empty());',
+      'void check(FakeRepository sut) { expectLater(sut.stream, emits(1)); }',
     ]) assert.deepEqual(codes(source(other)), [], other);
     assert.deepEqual(codes(source('expect(LoginBloc().state, LoginInitial());')), []);
     assert.deepEqual(codes(source(
       'await expectLater(bloc.stream, emits(1));',
       '// flutter-rules: allow-manual-bloc-test -- coordinates two dependent streams\n',
     )), []);
+  });
+});
+
+test('a subject type comes from the declaration visible at the assertion', () => {
+  withProject({ blocTest: true }, (root) => {
+    write(root, blocProduction, 'class LoginBloc {}\n');
+    const codes = (tests) => {
+      write(root, blocTestPath, `${blocImport}import 'package:bloc_test/bloc_test.dart';\nvoid main() {\n  blocTest<LoginBloc, LoginState>('loads', build: () => LoginBloc(), act: (bloc) async { await bloc.stream.first; });\n${tests}\n}\n`);
+      return validate(root, [blocTestPath]).errors.map(({ code }) => code);
+    };
+    const cubit = "  test('state', () { final sut = LoginCubit(); expect(sut.state, 0); });\n";
+    const repository = "  test('stream', () async { final sut = FakeRepository(); await expectLater(sut.stream, emits(1)); });\n";
+    assert.deepEqual(codes(cubit + repository), []);
+    assert.deepEqual(codes(repository + cubit), []);
+    assert.deepEqual(codes(`  late LoginCubit sut;\n${repository}`), []);
+    assert.deepEqual(codes(`  late LoginCubit sut;\n${repository}  test('cubit', () async { await expectLater(sut.stream, emits(1)); });\n`), ['BLOC_TEST_MANUAL']);
+  });
+});
+
+test('importing or naming a Bloc does not turn other assertions into transition tests', () => {
+  withProject({}, (root) => {
+    const page = 'lib/features/login/presentation/pages/login_page.dart';
+    const file = 'test/features/login/presentation/pages/login_page_test.dart';
+    write(root, blocProduction, 'class LoginBloc {}\n');
+    write(root, page, 'class LoginPage {}\n');
+    const codes = (body) => {
+      write(root, file, `${blocImport}// Drives LoginBloc.\nvoid main() { ${body} }\n`);
+      return validate(root, [file]).errors.map(({ code }) => code);
+    };
+    const required = ['BLOC_TEST_DEPENDENCY', 'BLOC_TEST_IMPORT', 'BLOC_TEST_USAGE'];
+    assert.deepEqual(codes("testWidgets('a', (tester) async { await expectLater(repository.stream, emits(1)); });"), []);
+    assert.deepEqual(codes("testWidgets('a', (tester) async { await loginBloc.stream.first; });"), []);
+    assert.deepEqual(codes("test('a', () { expect(formatName('x'), 'X'); });"), []);
+    assert.deepEqual(codes("test('a', () { final sut = LoginBloc(); expect(sut.state, 1); });"), required);
+    assert.deepEqual(codes("test('a', () async { await expectLater(LoginBloc().stream, emits(1)); });"), required);
   });
 });
 
@@ -321,6 +372,16 @@ test('every lib directory can be mirrored without a root-test exception', () => 
       const [error, ...others] = validate(root, [misplaced]).errors;
       assert.deepEqual([error.code, error.expected, others.length], ['TEST_PATH_NOT_MIRRORED', mirrored, 0]);
     }
+    write(root, 'lib/app.dart', 'class App {}\n');
+    const appImport = "import 'package:example_app/app.dart';\n";
+    const rootDirective = '// flutter-rules: allow-root-test -- app-wide smoke flow crosses feature boundaries\n';
+    write(root, 'test/app_test.dart', `${appImport}void main() {}\n`);
+    assert.deepEqual(validate(root, ['test/app_test.dart']).errors, []);
+    write(root, 'test/app_test.dart', `${appImport}${routerImport}void main() {}\n`);
+    assert.deepEqual(validate(root, ['test/app_test.dart']).errors.map(({ code }) => code), ['TEST_PATH_NOT_MIRRORED']);
+    write(root, 'test/app_test.dart', `${rootDirective}${appImport}${routerImport}void main() {}\n`);
+    const excepted = validate(root, ['test/app_test.dart']);
+    assert.deepEqual([excepted.errors, excepted.exceptions.map(({ code }) => code)], [[], ['ROOT_TEST_EXCEPTION']]);
     write(root, 'lib/main.dart', 'void main() {}\n');
     write(root, 'test/widget_test.dart', "import 'package:example_app/main.dart';\nvoid main() {}\n");
     assert.deepEqual(validate(root, ['test/widget_test.dart']).errors, []);

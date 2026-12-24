@@ -122,8 +122,11 @@ started from; it then also checks every test changed since the merge-base with
 that ref. Use repeated `--file <path>` arguments only when validating an explicit
 file set outside the normal Git workflow. Fix every violation before completion.
 
-The message "nothing was validated" is not a pass when the task created or
-modified tests. Run the validator again with `--base` or `--file`.
+Exit code 0 means that tests were validated and passed. Exit code 1 means
+violations or an error. Exit code 2, with the message "nothing was validated" and
+`"validated": false` in the `--json` output, means that no changed test was
+found. When the task created or modified tests, run the validator again with
+`--base` or `--file`.
 
 A genuinely app-wide root test that imports code from a `lib/` subdirectory
 requires an auditable exception with a concrete reason. Importing a file directly

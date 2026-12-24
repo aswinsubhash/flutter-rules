@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ROOT_EXCEPTION = 'allow-root-test';
 const MANUAL_BLOC_EXCEPTION = 'allow-manual-bloc-test';
+const NOTHING_VALIDATED_EXIT_CODE = 2;
 
 function normalizePath(path) {
   return path.split(sep).join('/');
@@ -115,20 +116,185 @@ function bestExpectedPath(testPath, imports) {
   return expectedTestPath(matching ?? primary ?? imports[0]);
 }
 
-function isTransitionTest(testPath, source, imports) {
-  const usesBlocTest = /\bblocTest\s*</.test(source);
-  const hasPlainTest = /(^|[^A-Za-z])test\s*\(/m.test(source);
-  const namedForBloc = /_(?:bloc|cubit)_test\.dart$/.test(testPath);
-  const importsBloc = imports.some((path) => /_(?:bloc|cubit)\.dart$/.test(path));
-  // A stream assertion is a Bloc/Cubit transition only when the file is about one;
-  // the type-name match covers Blocs reached through a barrel import.
-  const blocSubject = namedForBloc || importsBloc || /\b[A-Z]\w*(?:Bloc|Cubit)\b/.test(source);
-  const manualTransition = blocSubject
-    && /\bexpectLater\s*\(/.test(source)
-    && /(?:\.stream\b|\bemits(?:InOrder|Through)?\b)/.test(source);
-  const widgetOnly = /\btestWidgets\s*\(/.test(source) && !hasPlainTest;
-  if (widgetOnly && !manualTransition && !usesBlocTest) return false;
-  return namedForBloc || manualTransition || (importsBloc && hasPlainTest) || usesBlocTest;
+// Blanks comments and strings but keeps every position, so brackets can be matched safely.
+function maskLiterals(source) {
+  return source.replace(
+    /\/\/.*|\/\*[\s\S]*?\*\/|'''[\s\S]*?'''|"""[\s\S]*?"""|\br'[^'\n]*'|\br"[^"\n]*"|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"/g,
+    (literal) => literal.replace(/[^\n]/g, ' '),
+  );
+}
+
+// Indexes a test file once: matching brackets, and the bracket that encloses each position.
+function parseSource(source) {
+  const code = maskLiterals(source);
+  const pairs = new Map();
+  const enclosing = new Int32Array(code.length);
+  const open = [];
+  for (let index = 0; index < code.length; index += 1) {
+    if (')]}'.includes(code[index]) && open.length) {
+      const start = open.pop();
+      pairs.set(start, index);
+      pairs.set(index, start);
+    }
+    enclosing[index] = open.at(-1) ?? -1;
+    if ('([{'.includes(code[index])) open.push(index);
+  }
+  return { code, pairs, enclosing, declarations: new Map() };
+}
+
+// Returns the code that ends at the position, without trailing whitespace. The length is
+// limited because callers only look at the last few tokens.
+function codeBefore(code, position) {
+  let end = position;
+  while (end > 0 && /\s/.test(code[end - 1])) end -= 1;
+  return code.slice(Math.max(0, end - 300), end);
+}
+
+// Returns the [start, end] range in which a variable declared at the given position is visible.
+function declarationScope({ code, pairs, enclosing }, position) {
+  for (let start = enclosing[position]; start >= 0; start = enclosing[start]) {
+    const end = pairs.get(start) ?? code.length;
+    // A brace after "(" or "," starts named parameters, not a block.
+    if (code[start] === '{' && !/[(,]$/.test(codeBefore(code, start))) return [start, end];
+    if (code[start] !== '(') continue;
+    // A parameter or loop variable is visible in the body that follows the parentheses.
+    const body = code.slice(end + 1).match(/^\s*(?:async\*?|sync\*)?\s*\{/);
+    if (body) return [start, pairs.get(end + body[0].length) ?? code.length];
+    const statementEnd = code.indexOf(';', end);
+    return [start, statementEnd < 0 ? code.length : statementEnd];
+  }
+  return [-1, code.length];
+}
+
+function declarationsOf(file, name) {
+  if (!file.declarations.has(name)) {
+    const pattern = new RegExp(String.raw`\b(?:(_?[A-Z]\w*)(?:<[^;=(){}]*>)?\??\s+(?:get\s+)?|(?:final|var|const|late|dynamic)\s+)${name}\b`, 'g');
+    file.declarations.set(name, [...file.code.matchAll(pattern)].map((match) => {
+      const index = match.index + match[0].length - name.length;
+      return { type: match[1], index, scope: declarationScope(file, index) };
+    }));
+  }
+  return file.declarations.get(name);
+}
+
+const EXPRESSION = String.raw`(?:(?:await|const|new)\s+)*([\w.]+)(?:<([^;(){}]*)>)?`;
+
+// Finds the declaration of a name that is visible at the given position. The innermost
+// scope wins, then the closest declaration before the position.
+function visibleDeclaration(file, name, position) {
+  return declarationsOf(file, name)
+    .filter(({ scope: [start, end] }) => start < position && end > position)
+    .sort((left, right) => right.scope[0] - left.scope[0]
+      || (right.index < position) - (left.index < position)
+      || right.index - left.index)[0];
+}
+
+function assignedValue(file, name, index) {
+  const { code, pairs } = file;
+  const match = code.slice(index).match(new RegExp(String.raw`^${name}\s*=(?![=>])\s*${EXPRESSION}\s*(\()?`));
+  if (!match) return null;
+  const end = index + match[0].length;
+  const called = Boolean(match[3]);
+  // In "LoginCubit().repository" the member decides, not the constructor.
+  const member = called ? code.slice((pairs.get(end - 1) ?? end) + 1).match(/^\s*\.(\w+)/)?.[1] : null;
+  return member ? { path: member, called: false } : { path: match[1], typeArgument: match[2], called };
+}
+
+// Decides from the type visible at the position whether an expression is a Bloc or Cubit.
+// The name decides only when the file shows no type, such as for an imported helper.
+function isBlocExpression(file, { path, typeArgument, called }, position, seen = new Set()) {
+  const segments = path.split('.').filter(Boolean);
+  if (called) {
+    const type = segments.find((segment) => /^_?[A-Z]/.test(segment)) ?? typeArgument?.trim();
+    if (type) return /(?:Bloc|Cubit)$/.test(type);
+  }
+  const name = segments.at(-1) ?? '';
+  const isLocal = segments.length === 1 || (segments.length === 2 && segments[0] === 'this');
+  const declaration = isLocal ? visibleDeclaration(file, name, position) : null;
+  if (declaration?.type) return /(?:Bloc|Cubit)$/.test(declaration.type);
+  if (declaration && !seen.has(declaration.index)) {
+    seen.add(declaration.index);
+    const initial = assignedValue(file, name, declaration.index);
+    const [start, end] = declaration.scope;
+    const values = initial ? [[initial, declaration.index]] : [...file.code.matchAll(new RegExp(String.raw`\b${name}\s*=(?![=>])`, 'g'))]
+      .filter(({ index }) => index > start && index < end)
+      .map(({ index }) => [assignedValue(file, name, index), index]);
+    const known = values.filter(([value]) => value);
+    if (known.length) return known.some(([value, index]) => isBlocExpression(file, value, index, seen));
+  }
+  return /(?:bloc|cubit)$/i.test(name);
+}
+
+// Reads the expression that ends right before the given position, such as "bloc!",
+// "(await buildBloc())", "LoginCubit(repo)" or "context.read<LoginBloc>()".
+function expressionBefore(file, position) {
+  const { code, pairs } = file;
+  let end = position;
+  while (end > 0 && /[\s!?]/.test(code[end - 1])) end -= 1;
+  let called = false;
+  if (code[end - 1] === ')') {
+    const open = pairs.get(end - 1);
+    if (open === undefined) return null;
+    const callee = codeBefore(code, open);
+    if (!/[\w>]$/.test(callee) || /\b(?:await|return)$/.test(callee)) {
+      const inner = expressionBefore(file, end - 1);
+      return inner && { ...inner, start: open };
+    }
+    called = true;
+    end = open;
+  }
+  while (end > 0 && /\s/.test(code[end - 1])) end -= 1;
+  const match = codeBefore(code, end).match(/([\w.]+)(?:<([^;(){}]*)>)?$/);
+  return match && { path: match[1], typeArgument: match[2], called, start: end - match[0].length };
+}
+
+// Walks a call chain such as ".skip(1).listen(...)" and reports whether it reads the stream.
+function readsStream({ code, pairs }, position) {
+  const link = /\s*\.(\w+)/y;
+  let index = position;
+  while (index < code.length) {
+    link.lastIndex = index;
+    const match = link.exec(code);
+    if (!match) return false;
+    if (/^(?:listen|toList|elementAt|(?:first|last|single)(?:Where)?)$/.test(match[1])) return true;
+    index = link.lastIndex;
+    if (code[index] === '(') index = (pairs.get(index) ?? code.length) + 1;
+  }
+  return false;
+}
+
+// Finds a manual assertion on a Bloc/Cubit stream outside blocTest, such as
+// expectLater(sut.stream, ...), await bloc!.stream.first or bloc.stream.listen(...).
+// Streams of other subjects, such as a fake repository, are not transitions, and
+// neither is stubbing a mock with when(() => bloc.stream).
+function assertsBlocStream(file, { assertionsOnly = false } = {}) {
+  const { code, pairs } = file;
+  const blocTests = [...code.matchAll(/\bblocTest\s*(?:<[^;(){}]*>)?\s*\(/g)]
+    .map(({ 0: call, index }) => [index, pairs.get(index + call.length - 1) ?? code.length]);
+  return [...code.matchAll(/\.stream\b/g)].some(({ 0: member, index }) => {
+    if (blocTests.some(([start, end]) => index > start && index < end)) return false;
+    const subject = expressionBefore(file, index);
+    if (!subject) return false;
+    const before = codeBefore(code, subject.start);
+    const asserted = /\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before);
+    const consumed = /\bawait\b\s*(?:\(\s*)*$/.test(before) || readsStream(file, index + member.length);
+    return (asserted || (consumed && !assertionsOnly)) && isBlocExpression(file, subject, index);
+  });
+}
+
+// Outside a file named for a Bloc, a plain test counts when it asserts a Bloc's state.
+function assertsBlocState(file) {
+  return [...file.code.matchAll(/\bexpect\s*\(\s*([\w.]+)[!?]?\.state\b/g)]
+    .some(({ 1: path, index }) => isBlocExpression(file, { path, called: false }, index));
+}
+
+function isTransitionTest(testPath, file) {
+  if (/\bblocTest\s*</.test(file.code)) return true;
+  const hasPlainTest = /(^|[^A-Za-z])test\s*\(/m.test(file.code);
+  const widgetOnly = /\btestWidgets\s*\(/.test(file.code) && !hasPlainTest;
+  if (assertsBlocStream(file, { assertionsOnly: widgetOnly })) return true;
+  if (widgetOnly) return false;
+  return /_(?:bloc|cubit)_test\.dart$/.test(testPath) || (hasPlainTest && assertsBlocState(file));
 }
 
 function typedBlocTest(source) {
@@ -153,35 +319,6 @@ function typedBlocTest(source) {
   return false;
 }
 
-// Decides from the declared or assigned type whether an expression is a Bloc or Cubit.
-// The name decides only when the file shows no type, such as for an imported helper.
-function isBlocExpression(source, path, typeArgument, seen = new Set()) {
-  const segments = path.split('.');
-  const typeName = segments.find((segment) => /^_?[A-Z]/.test(segment)) ?? typeArgument?.trim();
-  if (typeName) return /(?:Bloc|Cubit)$/.test(typeName);
-
-  const name = segments.at(-1);
-  if (!seen.has(name)) {
-    seen.add(name);
-    const declared = [...source.matchAll(new RegExp(`\\b(_?[A-Z]\\w*)(?:<[^;=()]*>)?\\??\\s+(?:get\\s+)?${name}\\b`, 'g'))]
-      .map(([, type]) => isBlocExpression(source, type));
-    const assigned = [...source.matchAll(new RegExp(`\\b${name}\\s*=(?![=>])\\s*(?:(?:await|const|new)\\s+)*([\\w.]+)(?:<([^;()]*)>)?`, 'g'))]
-      .map(([, value, valueType]) => isBlocExpression(source, value, valueType, seen));
-    const known = [...declared, ...assigned];
-    if (known.length) return known.some(Boolean);
-  }
-  return /(?:bloc|cubit)$/i.test(name);
-}
-
-// Finds a manual assertion on a Bloc/Cubit stream, such as
-// expectLater(sut.stream, ...) or expect(LoginCubit(repo).stream, ...).
-// Streams of other subjects, such as a fake repository, are not transitions.
-function assertsBlocStream(source) {
-  const code = source.replace(/(^|\s)\/\/.*$/gm, '$1');
-  const assertion = /\bexpect(?:Later)?\s*\(\s*([\w.]+)(?:<([^;()]*)>)?(?:\([^;]*?\))?[!?]?\s*\.stream\b/g;
-  return [...code.matchAll(assertion)].some(([, path, typeArgument]) => isBlocExpression(code, path, typeArgument));
-}
-
 function issue(code, file, message, expected) {
   return { code, file, message, ...(expected ? { expected } : {}) };
 }
@@ -204,16 +341,22 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files, base } 
 
   for (const file of testFiles) {
     const absolute = resolve(root, file);
-    if (!existsSync(absolute)) continue;
+    if (!existsSync(absolute)) {
+      if (files?.length) throw new Error(`Test file not found: ${file}`);
+      continue;
+    }
     const source = readFileSync(absolute, 'utf8');
     const imports = importsFrom(source, file, root, projectName);
     const productionImports = mirroredProductionImports(imports);
     const rootReason = directive(source, ROOT_EXCEPTION);
     const expectedProduction = expectedProductionPath(file);
     const expectedDirectory = dirname(expectedProduction);
-    // A test directly under test/ mirrors lib/ itself, where every import would match.
-    const mapped = existsSync(resolve(root, expectedProduction))
-      || (expectedDirectory !== 'lib' && imports.some((path) => path.startsWith(`${expectedDirectory}/`)));
+    // A test directly under test/ needs an exception to import code from a lib/ subdirectory,
+    // even when it mirrors a file directly under lib/.
+    const mapped = expectedDirectory === 'lib'
+      ? productionImports.length === 0 && existsSync(resolve(root, expectedProduction))
+      : existsSync(resolve(root, expectedProduction))
+        || imports.some((path) => path.startsWith(`${expectedDirectory}/`));
 
     if (mapped) {
       // Mirrors a production file or sits beside the production code it imports.
@@ -230,7 +373,8 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files, base } 
       exceptions.push({ code: 'ROOT_TEST_EXCEPTION', file, reason: rootReason });
     }
 
-    if (!isTransitionTest(file, source, imports)) continue;
+    const parsed = parseSource(source);
+    if (!isTransitionTest(file, parsed)) continue;
     const manualReason = directive(source, MANUAL_BLOC_EXCEPTION);
     if (manualReason) {
       exceptions.push({ code: 'MANUAL_BLOC_EXCEPTION', file, reason: manualReason });
@@ -242,14 +386,14 @@ export function validateTestPolicy({ projectRoot = process.cwd(), files, base } 
     if (!/^\s*import\s+['"]package:bloc_test\/bloc_test\.dart['"];?/m.test(source)) {
       errors.push(issue('BLOC_TEST_IMPORT', file, 'Bloc/Cubit transition tests must import package:bloc_test/bloc_test.dart.'));
     }
-    if (!typedBlocTest(source)) {
+    if (!typedBlocTest(parsed.code)) {
       errors.push(issue('BLOC_TEST_USAGE', file, 'Use blocTest<BlocType, StateType>(...) for Bloc/Cubit transitions, or document an approved manual exception.'));
-    } else if (assertsBlocStream(source)) {
+    } else if (assertsBlocStream(parsed)) {
       errors.push(issue('BLOC_TEST_MANUAL', file, 'This file also asserts a Bloc/Cubit stream manually. Convert those tests to blocTest<BlocType, StateType>(...), or document an approved manual exception.'));
     }
   }
 
-  return { projectRoot: root, files: testFiles, errors, exceptions };
+  return { projectRoot: root, validated: testFiles.length > 0, files: testFiles, errors, exceptions };
 }
 
 function parseArgs(argv) {
@@ -273,7 +417,7 @@ function parseArgs(argv) {
 }
 
 function formatResult(result) {
-  if (!result.files.length) {
+  if (!result.validated) {
     return 'No changed Dart tests found; nothing was validated. Pass --base <ref> to include committed work, or --file <path> for an explicit set.';
   }
   if (!result.errors.length) {
@@ -294,13 +438,15 @@ function formatResult(result) {
 export function run(argv = process.argv.slice(2), { log = console.log, error = console.error } = {}) {
   const options = parseArgs(argv);
   if (options.help) {
-    log('Usage: validate-test-policy.mjs [--project <dir>] [--base <ref>] [--file <test.dart> ...] [--json]');
+    log('Usage: validate-test-policy.mjs [--project <dir>] [--base <ref>] [--file <test.dart> ...] [--json]\n'
+      + 'Exit codes: 0 passed, 1 violations or an error, 2 no test found to validate.');
     return 0;
   }
   const result = validateTestPolicy(options);
   const output = options.json ? JSON.stringify(result, null, 2) : formatResult(result);
-  (result.errors.length ? error : log)(output);
-  return result.errors.length ? 1 : 0;
+  const exitCode = result.errors.length ? 1 : result.validated ? 0 : NOTHING_VALIDATED_EXIT_CODE;
+  (exitCode ? error : log)(output);
+  return exitCode;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === SCRIPT_PATH) {
