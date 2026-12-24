@@ -18,6 +18,7 @@ const HOOK_PHASES = {
   addTearDown: PHASE.tearDown,
 };
 const HOOKS = Object.keys(HOOK_PHASES).join('|');
+const OWNERS = 'blocTest|testWidgets|test|group';
 
 function normalizePath(path) {
   return path.split(sep).join('/');
@@ -219,8 +220,9 @@ function statementEnd({ code, pairs }, position) {
   return index;
 }
 
-// Lists the assignments to a declared variable with the time at which each one runs.
-// An assignment in a setUp callback serves the group around it, or the whole file.
+// Lists the assignments to a declared variable with the time at which each one runs. An
+// assignment in a setUp callback serves the group around it, or the whole file. One in a
+// local helper is listed for every use of the helper, with that use as its run position.
 function assignmentsOf(file, name, declaration) {
   if (!declaration.assignments) {
     const offset = Math.max(0, declaration.scope[0]);
@@ -228,37 +230,75 @@ function assignmentsOf(file, name, declaration) {
     declaration.assignments = [...file.code.slice(offset, declaration.scope[1]).matchAll(pattern)]
       .map((match) => offset + match.index)
       .filter((index) => visibleDeclaration(file, name, index) === declaration)
-      .map((index) => {
-        const hook = enclosingCall(file, index, HOOKS);
-        const owner = enclosingCall(file, hook?.start ?? index, 'blocTest|testWidgets|test|group');
+      .flatMap((index) => contextsOf(file, index).map((runsAt) => {
+        const hook = enclosingCall(file, runsAt, HOOKS);
+        const owner = enclosingCall(file, hook?.start ?? runsAt, OWNERS);
         const inTest = Boolean(owner) && owner.name !== 'group';
         const start = owner?.start ?? -1;
         return {
           index,
-          effect: statementEnd(file, index),
+          runsAt,
+          effect: statementEnd(file, runsAt),
           hook,
           phase: hook ? HOOK_PHASES[hook.name] : inTest ? PHASE.test : PHASE.declaration,
           start,
           end: file.pairs.get(start) ?? file.code.length,
         };
-      });
+      }));
   }
   return declaration.assignments;
+}
+
+// Reports whether the code at the position runs later than the group or file body around
+// it, because it is inside a function that is not a group callback.
+function isDeferred({ code, pairs, enclosing }, position) {
+  let index = position;
+  for (let open = enclosing[position]; ; open = enclosing[open]) {
+    // Look for an arrow function in the current statement or argument.
+    for (index -= 1; index > open && !/[;,{}]/.test(code[index]); index -= 1) {
+      if (/[)\]]/.test(code[index])) index = pairs.get(index) ?? open;
+      else if (code.startsWith('=>', index)) return true;
+    }
+    if (open < 0) return false;
+    index = open;
+    if (code[open] !== '{') continue;
+    const head = codeBefore(code, open).match(/\)\s*(?:async\*?|sync\*)?$/);
+    if (!head) continue;
+    const parameters = pairs.get(code.lastIndexOf(')', open));
+    const callee = codeBefore(code, parameters);
+    if (/\bmain$/.test(callee)) return false;
+    if (/\b(?:if|for|while|switch|catch)$/.test(callee)) continue;
+    const call = enclosing[parameters];
+    if (/[(,]$/.test(callee) && /\bgroup$/.test(codeBefore(code, call))) {
+      // A group callback runs at once, as part of the body around the group.
+      index = call;
+      open = call;
+      continue;
+    }
+    return true;
+  }
 }
 
 // Finds the assignment whose value a variable has at the position. Assignments run in
 // phases: group bodies, setUpAll, setUp, then the test. Within a phase, inner groups run
 // after outer ones, and callbacks run in the order in which they are registered.
 function reachingAssignment(file, name, declaration, position) {
-  const currentHook = enclosingCall(file, position, HOOKS);
-  const rank = ({ index, effect, hook, phase, start, end }) => {
+  const readHook = enclosingCall(file, position, HOOKS);
+  const readOwner = enclosingCall(file, readHook?.start ?? position, OWNERS);
+  const inTest = readOwner && readOwner.name !== 'group';
+  // A function that no test or hook uses directly may run at any time, so assume a test.
+  const readPhase = readHook && HOOK_PHASES[readHook.name] !== PHASE.tearDown ? HOOK_PHASES[readHook.name]
+    : readHook || inTest || isDeferred(file, position) ? PHASE.test : PHASE.declaration;
+  const rank = ({ runsAt, effect, hook, phase, start, end }) => {
     if (start >= position || end <= position) return null;
-    if (index <= position && position <= effect) return null;
+    if (runsAt <= position && position <= effect) return null;
     const runsBefore = effect < position;
-    if (hook && hook.start === currentHook?.start) return runsBefore ? PHASE.test : null;
-    if (phase === PHASE.tearDown) return null;
-    if (phase === PHASE.test || hook?.name === currentHook?.name) {
-      if (phase !== PHASE.declaration && !runsBefore) return null;
+    if (hook && hook.start === readHook?.start) return runsBefore ? PHASE.test : null;
+    if (phase === PHASE.tearDown || phase > readPhase) return null;
+    // Outer groups finish a phase first. In the same test or group, source order decides.
+    const sameOwner = start === (readOwner?.start ?? -1);
+    if (phase === readPhase && (phase === PHASE.test || sameOwner || phase === PHASE.declaration) && !runsBefore) {
+      return phase === PHASE.test && !inTest ? phase : null;
     }
     return phase;
   };
@@ -269,6 +309,7 @@ function reachingAssignment(file, name, declaration, position) {
       || right.assignment.start - left.assignment.start
       || (left.phase === PHASE.declaration
         ? (right.assignment.effect < position) - (left.assignment.effect < position) : 0)
+      || right.assignment.runsAt - left.assignment.runsAt
       || right.assignment.index - left.assignment.index)[0]?.assignment;
 }
 
@@ -314,7 +355,8 @@ function readsOf(file, name, declaration) {
       for (const context of contextsOf(file, index)) {
         // An assignment inside the helper itself comes last.
         const local = helper && assignmentsOf(file, name, declaration)
-          .filter((assignment) => assignment.index > helper.start && assignment.effect < index).at(-1);
+          .filter((assignment) => assignment.runsAt === context
+            && assignment.index > helper.start && statementEnd(file, assignment.index) < index).at(-1);
         const assignment = local ?? reachingAssignment(file, name, declaration, context);
         if (!declaration.reads.has(assignment)) declaration.reads.set(assignment, []);
         declaration.reads.get(assignment).push({ index, context });
@@ -414,8 +456,11 @@ function isReadManually(file, start, end, context, seen) {
   const declaration = visibleDeclaration(file, name, assignment);
   if (!declaration || seen.has(assignment)) return false;
   seen.add(assignment);
-  const reach = assignmentsOf(file, name, declaration).find(({ index }) => index === assignment);
-  return (readsOf(file, name, declaration).get(reach) ?? [])
+  // A write to a property, such as fixture.states, has no tracked assignment.
+  const reads = readsOf(file, name, declaration);
+  return assignmentsOf(file, name, declaration)
+    .filter(({ index }) => index === assignment)
+    .flatMap((reach) => reads.get(reach) ?? [])
     .some((use) => isReadManually(file, use.index, use.index + name.length, use.context, seen));
 }
 

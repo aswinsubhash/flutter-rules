@@ -384,6 +384,28 @@ test('a shared fixture has the value that reaches each test', () => {
     assert.deepEqual(codes(`${fixture}${setUp(cubit)}${assertsNow}${setUp(repository)}`), []);
     assert.deepEqual(codes(`${fixture}${setUp(cubit)}${assertsNow}setUpAll(() { ${repository} });\n`), flagged);
 
+    // A read sees only what ran before it.
+    const setUpAll = (body) => `setUpAll(() { ${body} });\n`;
+    const assertsCaptured = "test('emits', () { expectLater(captured, emits(1)); });\n";
+    const captured = `${fixture}late Stream<int> captured;\n`;
+    const capture = 'captured = states.skip(1);';
+    assert.deepEqual(codes(captured + setUpAll(cubit) + setUpAll(capture) + setUp(repository) + assertsCaptured), flagged);
+    assert.deepEqual(codes(captured + setUpAll(repository) + setUpAll(capture) + setUp(cubit) + assertsCaptured), []);
+    assert.deepEqual(codes(`var states = cubit.stream;\nfinal captured = states.skip(1);\n${setUp(repository)}${assertsCaptured}`), flagged);
+    assert.deepEqual(codes(`var states = repository.stream;\nfinal captured = states.skip(1);\n${setUp(cubit)}${assertsCaptured}`), []);
+    assert.deepEqual(codes(`var states = cubit.stream;\ngroup('g', () { final captured = states.skip(1);\n${setUp(repository)}${assertsCaptured} });`), flagged);
+    assert.deepEqual(codes(`${captured}group('g', () { ${setUp(capture)}${assertsCaptured} });\n${setUp(cubit)}`), flagged);
+
+    // An assignment in a helper runs where the helper is used.
+    const init = `void init() { ${cubit} }\n`;
+    assert.deepEqual(codes(`var states = repository.stream;\n${init}setUp(init);\n${asserts}`), flagged);
+    assert.deepEqual(codes(`${fixture}${init}group('a', () { setUp(init); ${waits} });\n${group(repository, asserts)}`), []);
+    assert.deepEqual(codes(`${fixture}${init}test('a', () { init(); ${repository} expectLater(states, emits(1)); });`), []);
+    assert.deepEqual(codes(`void check() { final states = cubit.stream; expectLater(states, emits(1)); }\ntest('a', check);`), flagged);
+
+    // A write to a property is not a write to a variable with the same name.
+    assert.deepEqual(codes("void check(Stream<int> states) { fixture.states = cubit.stream; expectLater(states, emits(1)); }\ntest('a', () { check(repository.stream); });"), []);
+
     // A value that is derived from the stream still counts as the stream.
     const inTest = (body) => codes(`test('a', () { ${body} });`);
     assert.deepEqual(inTest('var states = cubit.stream; states = states.skip(1); expectLater(states, emits(1));'), flagged);
