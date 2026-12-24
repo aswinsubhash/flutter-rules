@@ -25,7 +25,7 @@ Inspect directly changed files and only the affected dependency, public API, rou
 - Read the implementation and acceptance criteria before judging it.
 - Read only Flutter Rules references relevant to the changed and affected surfaces.
 - Run appropriate project validation when available, including `flutter analyze` and focused tests. Record every check as `passed`, `failed`, `blocked`, or `not-run`; never imply an unexecuted check passed.
-- When the reviewed range changes Dart tests, run the policy validator from `references/testing.md` and record it as a validation. The validator reads the files in the checkout where it runs, so match it to the target:
+- When the reviewed range changes Dart tests, run the policy validator from `references/testing.md` and record it as a validation. Exit code 2 means that nothing was validated, so record it as `not-run`, not `passed`. The validator reads the files in the checkout where it runs, so match it to the target:
   - Current worktree: use `--base <baseline>`.
   - Explicit file list: pass each test with `--file <path>`.
   - Earlier commit or a branch that is not checked out: create a temporary detached `git worktree` at the target, outside the project, run the validator there with `--base <baseline>`, then remove that worktree. If you cannot create one, record the check as `not-run`.
@@ -61,11 +61,12 @@ Do not assign `medium` or `high` severity to hypothetical navigation behavior wi
 
 - Run a review, fix and review-again loop only when the user asks for it. That request authorizes remediation between rounds.
 - Before the first round, propose a round limit and a list of accepted limitations (each with a reason), save them to `.flutter-rules/reviews/<YYYYMMDDTHHMMSSZ>-<feature-slug>-loop.md`, and get the user's approval.
+- When the request already says when to stop, such as "loop until clean", record that in the loop file instead of asking for a round limit. Ask before the first round only if you propose accepted limitations. Stop and ask when a finding returns after it was fixed.
 - Give that loop file to every reviewer. Add to it only with the user's approval.
 - Use a fresh reviewer each round: a subagent or new session that has not seen earlier rounds and receives only the review scope and the loop file. If the host cannot start one, say so before the first round and record it as a review limitation.
 - Treat each round as a full review with its own report directory. Render intermediate rounds with `--no-open` and open only the final report.
 - Between rounds, fix only `confirmed` findings, following the workflow in `SKILL.md`. Leave `needs-verification` findings for the user.
-- Stop when a round reports no confirmed findings or the round limit is reached.
+- Stop when a round reports no confirmed findings or the round limit, if there is one, is reached.
 - In the final report, add each accepted limitation to `metadata.limitations` with the prefix `Accepted limitation (unfixed):`, record the round number there, and list what the last round did not cover in `unverifiedAreas`.
 
 ## Report data

@@ -865,6 +865,13 @@ tbody td { border-top: 1px solid var(--border-subtle); }
 }
 
 @media print {
+  /* Browsers drop background colors by default, so code needs dark text on paper. */
+  :root {
+    --code-bg: var(--bg-subtle);
+    --code-text: var(--text-primary);
+    --code-gutter: var(--text-muted);
+    --code-border: var(--border-strong);
+  }
   .topbar, .filters-panel, .finding-expand-icon, .copy-fix-btn, .scope-details summary { display: none !important; }
   body { background: #ffffff; }
   .evidence-box, .action-card, .change-card-item, .context-card, .pass-card, tr { break-inside: avoid; }

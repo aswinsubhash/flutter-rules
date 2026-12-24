@@ -26,6 +26,7 @@ const CHANGE_KIND_LABELS = {
 const BASIS_TYPES = ['flutter-rule', 'requirement', 'correctness', 'security', 'testing'];
 const VALIDATION_STATUSES = ['passed', 'failed', 'blocked', 'not-run'];
 const SCOPE_COLLAPSE_LIMIT = 12;
+const UTC_TIMESTAMP = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?Z$/;
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
@@ -88,9 +89,25 @@ function pathListAt(value, path, options) {
   return values;
 }
 
+function isJwtHeader(value) {
+  try {
+    return typeof JSON.parse(Buffer.from(value, 'base64url').toString('utf8'))?.alg === 'string';
+  } catch {
+    return false;
+  }
+}
+
+// Decodes possible JSON Web Token headers, so short payloads, spaced JSON and tokens
+// wrapped over several lines are found too. Base64 of a JSON object starts with "ew" or "ey".
+function containsJwt(text) {
+  return [text, text.replace(/\s*\n\s*/g, '')].some((candidate) =>
+    [...candidate.matchAll(/[A-Za-z0-9_-]{10,}(?=\.[A-Za-z0-9_-])/g)].some(([run]) =>
+      [...run.matchAll(/e[wy]/g)].some(({ index }) => isJwtHeader(run.slice(index)))));
+}
+
 function rejectSecrets(value, path = '$') {
   if (typeof value === 'string') {
-    if (SECRET_PATTERNS.some((pattern) => pattern.test(value))) fail(path, 'appears to contain a secret; redact it before rendering');
+    if (SECRET_PATTERNS.some((pattern) => pattern.test(value)) || containsJwt(value)) fail(path, 'appears to contain a secret; redact it before rendering');
     return;
   }
   if (Array.isArray(value)) {
@@ -130,8 +147,9 @@ export function validateReviewReport(report) {
     stringAt(metadata[key], `$.metadata.${key}`);
   }
   stringAt(metadata.generatedAt, '$.metadata.generatedAt');
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(metadata.generatedAt)
-    || Number.isNaN(Date.parse(metadata.generatedAt))) {
+  // Date.parse moves days that do not exist, such as February 30, into the next month.
+  if (!UTC_TIMESTAMP.test(metadata.generatedAt)
+    || new Date(metadata.generatedAt).toISOString().slice(0, 10) !== metadata.generatedAt.slice(0, 10)) {
     fail('$.metadata.generatedAt', 'must be a valid UTC ISO 8601 timestamp');
   }
   pathListAt(metadata.scope, '$.metadata.scope', { required: true });

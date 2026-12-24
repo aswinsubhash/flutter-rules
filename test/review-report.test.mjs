@@ -395,9 +395,23 @@ test('validator rejects unsafe paths, line ranges, and likely secrets', () => {
   jwt.findings[0].evidence[0].excerpt = `final token = '${['eyJ', 'hbGciOiJIUzI1NiJ9'].join('')}.${['eyJ', 'zdWIiOiIxMjM0NTYifQ'].join('')}.c2lnbmF0dXJl';`;
   assert.throws(() => validateReviewReport(jwt), /appears to contain a secret/);
 
+  const encode = (value) => Buffer.from(value).toString('base64url');
+  const payload = encode('{"a":1}');
+  for (const [name, token] of [
+    ['short payload', `${encode('{"alg":"HS256"}')}.${payload}.sig`],
+    ['spaced JSON', `${encode('{ "alg": "HS256" }')}.${encode('{ "a": 1 }')}.sig`],
+    ['multi-line JSON', `${encode('{\n  "alg": "HS256"\n}')}.${payload}.sig`],
+    ['wrapped token', `Bearer\n  ${encode('{"alg":"HS256","typ":"JWT"}').replace(/(.{12})/g, '$1\n  ')}.${payload}.sig`],
+    ['prefixed token', `session_${encode('{"alg":"none"}')}.${payload}.`],
+  ]) {
+    const report = reportFixture();
+    report.findings[0].evidence[0].excerpt = token;
+    assert.throws(() => validateReviewReport(report), /appears to contain a secret/, name);
+  }
+
   const ordinaryText = reportFixture();
   ordinaryText.findings[0].impact = 'Users cannot reset a password after session expiry.';
-  ordinaryText.findings[0].evidence[0].excerpt = 'token = refreshToken;';
+  ordinaryText.findings[0].evidence[0].excerpt = 'token = refreshToken;\nfinal key = keyedRepository.eyebrowStyles.first;\nreviewController.newestEntry.dispose();';
   assert.doesNotThrow(() => validateReviewReport(ordinaryText));
 });
 
@@ -447,10 +461,26 @@ test('schema and renderer agree on paths and timestamps', () => {
     ['2026-08-21T10:20:30.000Z', true],
     ['2026-08-21T10:20:30+04:00', false],
     ['2026-08-21', false],
+    ['2026-99-99T99:99:99Z', false],
+    ['2026-08-21T24:00:00Z', false],
   ]) {
     assert.equal(timePattern.test(time), valid, `schema: ${time}`);
     assert.equal(accepts((report) => { report.metadata.generatedAt = time; }), valid, `renderer: ${time}`);
   }
+});
+
+test('renderer rejects days that do not exist', () => {
+  const report = reportFixture();
+  report.metadata.generatedAt = '2026-02-30T10:20:30Z';
+  assert.throws(() => validateReviewReport(report), /valid UTC ISO 8601 timestamp/);
+});
+
+test('printed code does not rely on background colors', () => {
+  const css = readFileSync(resolve('src/flutter-rules/assets/review-report.css'), 'utf8');
+  const print = css.slice(css.indexOf('@media print'));
+  assert.match(print, /--code-bg: var\(--bg-subtle\);/);
+  assert.match(print, /--code-text: var\(--text-primary\);/);
+  assert.match(print, /--code-gutter: var\(--text-muted\);/);
 });
 
 test('browser command selection is platform-specific and uses a file URL', () => {
