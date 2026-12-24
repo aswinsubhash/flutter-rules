@@ -599,6 +599,42 @@ test('explicit Claude install uses the adapter and warns about Devin', async () 
   }
 });
 
+test('Claude install first installs a missing or outdated shared skill', async () => {
+  for (const state of ['missing', 'outdated']) {
+    const home = tempHome();
+    const canonical = join(home, '.agents', 'skills', 'flutter-rules');
+    const claudePath = join(home, '.claude', 'skills', 'flutter-rules');
+    if (state === 'outdated') {
+      copyCanonical(home);
+      const skillPath = join(canonical, 'SKILL.md');
+      writeFileSync(skillPath, readFileSync(skillPath, 'utf8').replace(`version: "${packageVersion}"`, 'version: "1.0.0"'));
+    }
+    const list = JSON.stringify(state === 'missing' ? [] : [managerEntry('test-source')]);
+    const agents = [];
+    const runner = fakeRunner({
+      responses: [
+        { code: 0, stdout: list, stderr: '' },
+        { code: 0, stdout: '', stderr: '' },
+        { code: 0, stdout: '', stderr: '' },
+        { code: 0, stdout: JSON.stringify([managerEntry('test-source', ['Codex', 'Claude Code'])]), stderr: '' },
+      ],
+      onRun: ({ args }) => {
+        if (args[1] !== 'add') return;
+        const agent = args[args.indexOf('--agent') + 1];
+        agents.push(agent);
+        copyCanonical(home, agent === 'codex' ? canonical : claudePath);
+      },
+    });
+    try {
+      assert.equal(await runCli(['install', 'claude'], runOptions(home, runner)), 0, state);
+      assert.deepEqual(agents, ['codex', 'claude-code'], state);
+      assert.equal(inspectSkillDirectory(canonical, packageVersion).healthy, true, state);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
 test('explicit Claude install migrates an owned stale v1 copy', async () => {
   const home = tempHome();
   const canonical = copyCanonical(home);
@@ -989,6 +1025,28 @@ test('legacy cleanup preserves non-user Claude scope and its marketplace', () =>
     assert.equal(result.removed.length, 0);
     assert.match(result.warnings.join('\n'), /non-user-scoped legacy Claude plugin/);
     assert.equal(runner.calls.length, 2);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('real pinned Skills CLI installs Claude Code without a prior shared install', { timeout: 120_000 }, async () => {
+  const home = tempHome();
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'AppData', 'Roaming'),
+    FLUTTER_RULES_INSTALL_HOME: home,
+    FLUTTER_RULES_SKILL_SOURCE: repoRoot,
+    NO_COLOR: '1',
+    PATH: process.platform === 'win32' ? dirname(process.execPath) : '/usr/bin:/bin',
+  };
+  try {
+    assert.equal(await runCli(['install', 'claude'], { env, home, packageRoot: repoRoot, log: () => {}, error: () => {} }), 0);
+    for (const parent of ['.agents', '.claude']) {
+      assert.equal(inspectSkillDirectory(join(home, parent, 'skills', 'flutter-rules'), packageVersion).healthy, true, parent);
+    }
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
