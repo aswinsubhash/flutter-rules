@@ -189,6 +189,9 @@ test('content comparison covers the whole skill directory', () => {
     rmSync(stylesheet);
     mkdirSync(stylesheet);
     assert.ok(differingFiles(installed, bundled).includes('assets/review-report.css'));
+    rmSync(join(installed, 'assets'), { recursive: true });
+    writeFileSync(join(installed, 'assets'), '');
+    assert.ok(differingFiles(installed, bundled).includes('assets'));
     for (const file of skillFiles(bundled)) {
       const copy = copyCanonical(home, join(home, 'missing', file.replaceAll('/', '-')));
       rmSync(join(copy, file));
