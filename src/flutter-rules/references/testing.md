@@ -10,6 +10,24 @@
   databases, and repositories only when isolation is necessary.
 - Keep tests deterministic, focused, and easy to maintain.
 
+### Prove every test can fail
+
+- A new test, or a test whose assertions, setup, or exercised behavior changed,
+  is complete only after it has been seen failing while the behavior it names is
+  missing or broken, and passing once it is correct.
+- A test that was only moved or renamed needs no new failure proof. Run it once
+  after the move and confirm it passes.
+- For a fix, run the test before applying the fix. For a test added to working
+  code, break that behavior on purpose and confirm the test fails.
+- Before breaking code on purpose, save a copy of the file outside the project
+  tree. Restore from that copy, confirm the two are identical, then delete the
+  copy. Never restore with `git checkout` or `git restore`, which can discard
+  uncommitted work.
+- Check that the assertion cannot pass by accident: values tied to the right
+  widget, no match on blank or default output, no dependence on test order or
+  on state cached by an earlier test.
+- State in the final response how each of these tests was seen to fail.
+
 ## Native plugin flows
 
 - When changing a native plugin wrapper, add focused tests for known, recoverable
@@ -41,11 +59,12 @@ with these required paths:
 | --- | --- |
 | `lib/features/<feature>/<layer>/<file>.dart` | `test/features/<feature>/<layer>/<file>_test.dart` |
 | `lib/core/<layer>/<file>.dart` | `test/core/<layer>/<file>_test.dart` |
+| `lib/<directory>/<file>.dart`, such as `lib/app/router/` | `test/<directory>/<file>_test.dart` |
 
 `<layer>` may be a nested path such as `data/repositories` or
 `presentation/bloc`; mirror every directory level.
 
-- Never add a new feature-specific or core-specific test directly under `test/`.
+- Never add a new test for code in a `lib/` subdirectory directly under `test/`.
 - Reserve root-level test files for genuinely app-wide smoke or integration
   behavior.
 - When creating, restoring, or modifying coverage in a flat legacy test, move
@@ -97,12 +116,26 @@ Rules skill directory:
 node "<skill-root>/scripts/validate-test-policy.mjs" --project .
 ```
 
-The validator checks staged, unstaged, and untracked Dart tests. Use repeated
-`--file <path>` arguments only when validating an explicit file set outside the
-normal Git workflow. Fix every violation before completion.
+The validator checks staged, unstaged, and untracked Dart tests. When some of the
+work is already committed, add `--base <ref>` with the branch or commit the work
+started from; it then also checks every test changed since the merge-base with
+that ref. Use repeated `--file <path>` arguments only when validating an explicit
+file set outside the normal Git workflow. Fix every violation before completion.
 
-A genuinely app-wide root test that imports feature or core code requires an
-auditable exception with a concrete reason:
+Exit code 0 means that tests were validated and passed. Exit code 1 means
+violations or an error. Exit code 2, with the message "nothing was validated" and
+`"validated": false` in the `--json` output, means that no changed test was
+found. When the task created or modified tests, run the validator again with
+`--base` or `--file`.
+
+The validator reads the syntax of one test file. It follows variables, `setUp`
+callbacks, and named helper functions in that file. It does not follow code in
+other files, functions stored in variables, or conditions. The rules also apply
+where the validator cannot follow the code, so check those tests yourself.
+
+A genuinely app-wide root test that imports code from a `lib/` subdirectory
+requires an auditable exception with a concrete reason. Importing a file directly
+under `lib/`, such as `main.dart`, does not:
 
 ```dart
 // flutter-rules: allow-root-test -- app-wide smoke flow crosses feature boundaries
@@ -119,6 +152,12 @@ exception and its reason in the final response.
 - Use integration tests for critical flows that cross multiple real layers.
 - For new or modified Cubit/Bloc transition tests, follow the mandatory
   `bloc_test` policy and exception rules in `references/state.md`.
+
+### When to run what
+
+- While editing, run only the test folders touched by the change.
+- Run the full suite once before reporting the task done, as its own command,
+  in the background when the tool supports it.
 
 ## Mocking
 
@@ -144,3 +183,14 @@ exception and its reason in the final response.
   when the displayed copy itself is the behavior under test.
 - Keep widget-test fixtures minimal. Prefer Flutter primitives unless a custom
   design-system component is the behavior under test.
+
+### Layout and text-scale tests
+
+- Use the app's own sizing setup (for example the same `ScreenUtilInit`
+  arguments and theme font as the app root) and load the real font assets.
+  Default test fonts and sizing can hide or invent overflows.
+- Keep this setup in one shared helper under `test/support/` instead of
+  repeating it per test file.
+- Cover the narrowest supported width and a normal width, at text scales 1.0,
+  1.3, 2.0 and 3.0. Add the longest supported translation, and system bold text
+  when the code measures text itself.

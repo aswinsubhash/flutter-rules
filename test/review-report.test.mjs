@@ -153,12 +153,16 @@ test('complete report validates and renders every review section', () => {
     'Review Limitations',
     'Classification Reference',
   ]) assert.match(html, new RegExp(heading));
+  const effortLegend = html.match(/<div class="guide-title">Effort<\/div><p>(.*?)<\/p>/)?.[1];
+  assert.match(effortLegend, /not a time estimate/);
+  assert.doesNotMatch(effortLegend, /\d\s*[mhd]\b|multi-day/);
   assert.match(html, /Content-Security-Policy/);
   assert.match(html, /default-src 'none'/);
   assert.match(html, /script-src 'sha256-[A-Za-z0-9+/=]+'/);
   assert.match(html, /style-src 'sha256-[A-Za-z0-9+/=]+'/);
   assert.doesNotMatch(html, /unsafe-inline/);
   assert.match(html, /data-filter="severity"/);
+  for (const [control] of html.matchAll(/<(?:select|input)\b[^>]*>/g)) assert.match(control, /aria-label="[^"]+"/);
   assert.doesNotMatch(html, /<script\s+src=/);
   assert.doesNotMatch(html, /<link\s+[^>]*href=/);
   assert.doesNotMatch(html, /type="checkbox"|type="radio"|<form/);
@@ -194,7 +198,7 @@ test('finding layout remains readable with long paths and dense content', () => 
   assert.match(html, /class="finding-primary-col"/);
   assert.match(html, /class="finding-sidebar-col"/);
   assert.match(html, /class="action-card remediation-card"/);
-  assert.match(html, new RegExp(longPath.replaceAll('.', '\\.')));
+  assert.ok(html.includes(`<li>${longPath.replaceAll('/', '/<wbr>')}</li>`));
   assert.doesNotMatch(html, / style="/);
   const css = readFileSync(resolve('src/flutter-rules/assets/review-report.css'), 'utf8');
   assert.match(css, /grid-template-columns: minmax\(0, 1\.7fr\) minmax\(280px, 1fr\)/);
@@ -207,8 +211,8 @@ test('finding layout remains readable with long paths and dense content', () => 
 test('findings expose action bridges: anchors, copy instructions, expand controls', () => {
   const report = reportFixture();
   const html = renderReviewReport(report);
-  assert.match(html, /<details class="finding-card[^"]*" id="AUTH-1"/);
-  assert.match(html, /<details class="finding-card[^"]*" id="AUTH-2"/);
+  assert.match(html, /<details class="finding-card[^"]*" id="finding-AUTH-1"/);
+  assert.match(html, /<details class="finding-card[^"]*" id="finding-AUTH-2"/);
   assert.match(html, /data-copy-fix="Fix AUTH-1: Invalidate the session before returning the refresh failure\."/);
   assert.match(html, /Copy fix instruction/);
   assert.match(html, /data-expand-all/);
@@ -217,6 +221,7 @@ test('findings expose action bridges: anchors, copy instructions, expand control
   assert.match(javascript, /navigator\.clipboard\.writeText/);
   assert.match(javascript, /execCommand\('copy'\)/);
   assert.match(javascript, /hasAttribute\('data-finding'\)/);
+  assert.match(javascript, /addEventListener\('hashchange', openLinkedFinding\)/);
 });
 
 test('copy instruction escapes hostile remediation text', () => {
@@ -225,6 +230,58 @@ test('copy instruction escapes hostile remediation text', () => {
   const html = renderReviewReport(report);
   assert.match(html, /data-copy-fix="Fix AUTH-1: Escape &quot;quotes&quot; &amp; &lt;tags&gt; before rendering\."/);
   assert.doesNotMatch(html, /data-copy-fix="[^"]*<tags>/);
+});
+
+test('header shows escaped review metadata', () => {
+  const report = reportFixture();
+  report.metadata.branch = 'feature/<b>auth</b>';
+  const line = renderReviewReport(report).match(/<p class="hero-meta">(.*?)<\/p>/)[1];
+  assert.deepEqual([...line.matchAll(/<span>(.*?)<\/span>/g)].map(([, value]) => value), [
+    'example_app',
+    'feature/&lt;b&gt;auth&lt;/b&gt;',
+    'main@abc123 → HEAD@def456',
+    '2026-08-21 10:20 UTC',
+    'Rules 2.0.2',
+  ]);
+});
+
+test('severity bar sizes one segment per severity that has findings', () => {
+  const bar = (severities) => {
+    const report = reportFixture();
+    report.findings = severities.map((severity, index) => ({ ...report.findings[0], id: `F-${index}`, severity }));
+    const [, label, body] = renderReviewReport(report).match(/<svg class="severity-bar"[^>]*aria-label="([^"]*)">(.*?)<\/svg>/);
+    return { label, segments: [...body.matchAll(/<rect class="(\w+)"(?: x="([\d.]+)")? width="([\d.]+)"/g)].map(([, name, x, width]) => [name, Number(x ?? 0), Number(width)]) };
+  };
+  assert.deepEqual(bar(['low', 'high', 'low', 'low']), {
+    label: 'Findings by severity: 0 critical, 1 high, 0 medium, 3 low',
+    segments: [['high', 0, 24.88], ['low', 25.38, 74.63]],
+  });
+  assert.deepEqual(bar(['medium']).segments, [['medium', 0, 100]]);
+  assert.deepEqual(bar([]).segments, [['track', 0, 100]]);
+});
+
+test('long scopes start collapsed and short scopes stay visible', () => {
+  const report = reportFixture();
+  const scope = (count) => {
+    report.metadata.scope = Array.from({ length: count }, (_, index) => `lib/file_${index}.dart`);
+    return renderReviewReport(report).match(/<div class="scope-card">(.*?)<\/div>/)[1];
+  };
+  assert.match(scope(12), /^<ul class="file-tree-list">/);
+  assert.match(scope(13), /^<details class="scope-details"><summary>Show all 13 files<\/summary><ul/);
+});
+
+test('rule basis sits in the main column of a finding', () => {
+  const html = renderReviewReport(reportFixture());
+  assert.ok(html.indexOf('Rule & Basis') < html.indexOf('class="finding-sidebar-col"'));
+  assert.match(html, /data-result-count aria-live="polite">Showing 2 of 2</);
+});
+
+test('finding IDs that match section names keep element IDs unique', () => {
+  const report = reportFixture();
+  report.findings[0].id = 'summary';
+  report.findings[1].id = 'findings';
+  const ids = [...renderReviewReport(report).matchAll(/\sid="([^"]+)"/g)].map(([, id]) => id);
+  assert.deepEqual(ids.filter((id, index) => ids.indexOf(id) !== index), []);
 });
 
 test('empty review renders no action toolbar', () => {
@@ -265,7 +322,7 @@ test('renderer computes counts and supports an honest empty-findings state', () 
   assert.match(html, /Review validation and unverified areas/);
   assert.doesNotMatch(html, /<select data-filter="severity"/);
   for (const severity of ['critical', 'high', 'medium', 'low']) {
-    assert.match(html, new RegExp(`<div class="metric-card ${severity}"><div class="metric-num">0</div>`));
+    assert.match(html, new RegExp(`<div class="metric-card ${severity} is-zero"><div class="metric-num">0</div>`));
   }
 });
 
@@ -334,9 +391,27 @@ test('validator rejects unsafe paths, line ranges, and likely secrets', () => {
   secret.findings[0].evidence[0].excerpt = `Authorization: ${['Bea', 'rer'].join('')} ${'a1b2c3d4'.repeat(3)}`;
   assert.throws(() => validateReviewReport(secret), /appears to contain a secret/);
 
+  const jwt = reportFixture();
+  jwt.findings[0].evidence[0].excerpt = `final token = '${['eyJ', 'hbGciOiJIUzI1NiJ9'].join('')}.${['eyJ', 'zdWIiOiIxMjM0NTYifQ'].join('')}.c2lnbmF0dXJl';`;
+  assert.throws(() => validateReviewReport(jwt), /appears to contain a secret/);
+
+  const encode = (value) => Buffer.from(value).toString('base64url');
+  const payload = encode('{"a":1}');
+  for (const [name, token] of [
+    ['short payload', `${encode('{"alg":"HS256"}')}.${payload}.sig`],
+    ['spaced JSON', `${encode('{ "alg": "HS256" }')}.${encode('{ "a": 1 }')}.sig`],
+    ['multi-line JSON', `${encode('{\n  "alg": "HS256"\n}')}.${payload}.sig`],
+    ['wrapped token', `Bearer\n  ${encode('{"alg":"HS256","typ":"JWT"}').replace(/(.{12})/g, '$1\n  ')}.${payload}.sig`],
+    ['prefixed token', `session_${encode('{"alg":"none"}')}.${payload}.`],
+  ]) {
+    const report = reportFixture();
+    report.findings[0].evidence[0].excerpt = token;
+    assert.throws(() => validateReviewReport(report), /appears to contain a secret/, name);
+  }
+
   const ordinaryText = reportFixture();
   ordinaryText.findings[0].impact = 'Users cannot reset a password after session expiry.';
-  ordinaryText.findings[0].evidence[0].excerpt = 'token = refreshToken;';
+  ordinaryText.findings[0].evidence[0].excerpt = 'token = refreshToken;\nfinal key = keyedRepository.eyebrowStyles.first;\nreviewController.newestEntry.dispose();';
   assert.doesNotThrow(() => validateReviewReport(ordinaryText));
 });
 
@@ -347,6 +422,65 @@ test('schema file is valid JSON and matches the runtime contract version', () =>
   assert.deepEqual(schema.$defs.finding.properties.severity.enum, ['critical', 'high', 'medium', 'low']);
   assert.deepEqual(schema.$defs.finding.properties.riskTier.enum, ['R1', 'R2', 'R3', 'R4']);
   assert.deepEqual(schema.$defs.finding.properties.effort.enum, ['XS', 'S', 'M', 'L', 'XL']);
+});
+
+test('schema and renderer agree on paths and timestamps', () => {
+  const schema = JSON.parse(readFileSync(resolve('src/flutter-rules/schemas/review-report.schema.json'), 'utf8'));
+  const accepts = (change) => {
+    const report = reportFixture();
+    change(report);
+    try {
+      validateReviewReport(report);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const pathPattern = new RegExp(schema.$defs.projectPath.pattern);
+  for (const [path, valid] of [
+    ['lib/a.dart', true],
+    ['.flutter-rules/reviews/a.json', true],
+    ['lib/a..b.dart', true],
+    ['.', false],
+    ['./lib/a.dart', false],
+    ['lib//a.dart', false],
+    ['../a.dart', false],
+    ['lib/../a.dart', false],
+    ['/lib/a.dart', false],
+    ['C:/lib/a.dart', false],
+    ['lib\\a.dart', false],
+  ]) {
+    assert.equal(pathPattern.test(path), valid, `schema: ${path}`);
+    assert.equal(accepts((report) => { report.metadata.scope = [path]; }), valid, `renderer: ${path}`);
+  }
+
+  const timePattern = new RegExp(schema.$defs.metadata.properties.generatedAt.pattern);
+  for (const [time, valid] of [
+    ['2026-08-21T10:20:30Z', true],
+    ['2026-08-21T10:20:30.000Z', true],
+    ['2026-08-21T10:20:30+04:00', false],
+    ['2026-08-21', false],
+    ['2026-99-99T99:99:99Z', false],
+    ['2026-08-21T24:00:00Z', false],
+  ]) {
+    assert.equal(timePattern.test(time), valid, `schema: ${time}`);
+    assert.equal(accepts((report) => { report.metadata.generatedAt = time; }), valid, `renderer: ${time}`);
+  }
+});
+
+test('renderer rejects days that do not exist', () => {
+  const report = reportFixture();
+  report.metadata.generatedAt = '2026-02-30T10:20:30Z';
+  assert.throws(() => validateReviewReport(report), /valid UTC ISO 8601 timestamp/);
+});
+
+test('printed code does not rely on background colors', () => {
+  const css = readFileSync(resolve('src/flutter-rules/assets/review-report.css'), 'utf8');
+  const print = css.slice(css.indexOf('@media print'));
+  assert.match(print, /--code-bg: var\(--bg-subtle\);/);
+  assert.match(print, /--code-text: var\(--text-primary\);/);
+  assert.match(print, /--code-gutter: var\(--text-muted\);/);
 });
 
 test('browser command selection is platform-specific and uses a file URL', () => {

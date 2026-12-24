@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { runCli, parseArgs } from '../lib/cli.mjs';
 import { createCommandRunner } from '../lib/command-runner.mjs';
 import { cleanupLegacy, inspectLegacy } from '../lib/legacy-cleanup.mjs';
-import { inspectAdapterPath, inspectSkillDirectory, isOwnedSkillDirectory } from '../lib/skill-inspector.mjs';
+import { differingFiles, inspectAdapterPath, inspectSkillDirectory, isOwnedSkillDirectory, skillFiles } from '../lib/skill-inspector.mjs';
 import { createSkillsManager, resolveSkillsCliPath, skillSource, sourceStatus } from '../lib/skills-manager.mjs';
 
 const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -122,6 +122,96 @@ test('command runner resolves platform shims and rejects directories', () => {
       stdout: 'hello world',
       stderr: '',
     });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('dry run executes read-only commands and only prints the others', () => {
+  const output = [];
+  const runner = createCommandRunner({ dryRun: true, stdout: { write: (message) => output.push(message) } });
+  const script = ['-e', 'process.stdout.write("ran")'];
+  assert.equal(runner.run(process.execPath, script, { quiet: true, readOnly: true }).stdout, 'ran');
+  assert.deepEqual(output, []);
+  assert.equal(runner.run(process.execPath, script).stdout, '');
+  assert.match(output.join(''), /^DRY RUN: /);
+  assert.equal(runner.has('flutter-rules-missing-command'), false);
+});
+
+test('install and doctor reject content that differs from the published package', async () => {
+  const home = tempHome();
+  const errors = [];
+  const canonical = copyCanonical(home);
+  const list = { code: 0, stdout: JSON.stringify([pinnedEntry(`v${packageVersion}`)]), stderr: '' };
+  const options = (responses) => {
+    const result = runOptions(home, fakeRunner({ responses }), [], errors);
+    delete result.env.FLUTTER_RULES_SKILL_SOURCE;
+    return result;
+  };
+  const install = () => runCli(['install'], options([list, { code: 0, stdout: '', stderr: '' }, list]));
+  try {
+    const reference = join(canonical, 'references', 'api.md');
+    const original = readFileSync(reference, 'utf8');
+    writeFileSync(reference, original.replaceAll('\r\n', '\n').replaceAll('\n', '\r\n'));
+    assert.equal(await install(), 0);
+    assert.deepEqual(errors, []);
+
+    writeFileSync(reference, `${original}- Changed after publishing.\n`);
+    await assert.rejects(install(), /content differs from the published .* package: references\/api\.md/);
+    assert.match(errors.join('\n'), /Warning: Replacing local changes in .*: references\/api\.md\./);
+    const preview = options([list]);
+    preview.runner.dryRun = true;
+    assert.equal(await runCli(['install', '--dry-run'], preview), 0);
+    assert.match(errors.join('\n'), /Warning: Would replace local changes in .*: references\/api\.md\./);
+    assert.equal(await runCli(['doctor'], options([list])), 1);
+    assert.match(errors.join('\n'), /content differs from the published .* package: references\/api\.md/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('content comparison covers the whole skill directory', () => {
+  const home = tempHome();
+  const bundled = join(repoRoot, 'src', 'flutter-rules');
+  const installed = copyCanonical(home);
+  try {
+    writeFileSync(join(installed, '.DS_Store'), '');
+    assert.deepEqual(differingFiles(installed, bundled), []);
+    writeFileSync(join(installed, 'scripts', 'extra.mjs'), '');
+    assert.deepEqual(differingFiles(installed, bundled), ['scripts/extra.mjs']);
+    if (process.platform !== 'win32') {
+      const linked = join(installed, 'references', 'api.md');
+      rmSync(linked);
+      symlinkSync(join(bundled, 'references', 'api.md'), linked);
+      assert.deepEqual(differingFiles(installed, bundled), ['references/api.md', 'scripts/extra.mjs']);
+    }
+    const stylesheet = join(installed, 'assets', 'review-report.css');
+    rmSync(stylesheet);
+    mkdirSync(stylesheet);
+    assert.ok(differingFiles(installed, bundled).includes('assets/review-report.css'));
+    rmSync(join(installed, 'assets'), { recursive: true });
+    writeFileSync(join(installed, 'assets'), '');
+    assert.ok(differingFiles(installed, bundled).includes('assets'));
+    for (const file of skillFiles(bundled)) {
+      const copy = copyCanonical(home, join(home, 'missing', file.replaceAll('/', '-')));
+      rmSync(join(copy, file));
+      assert.equal(inspectSkillDirectory(copy, packageVersion).healthy, false, `${file} is not required`);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('doctor says when a source override disables the content comparison', async () => {
+  const home = tempHome();
+  copyCanonical(home);
+  const list = () => fakeRunner({ responses: [{ code: 0, stdout: JSON.stringify([managerEntry('test-source')]), stderr: '' }] });
+  const output = [];
+  try {
+    assert.equal(await runCli(['doctor'], runOptions(home, list(), output)), 0);
+    assert.match(output.join('\n'), /Content check: skipped because FLUTTER_RULES_SKILL_SOURCE is set/);
+    assert.equal(await runCli(['doctor', '--json'], runOptions(home, list(), output)), 0);
+    assert.equal(JSON.parse(output.at(-1)).contentCompared, false);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -290,11 +380,32 @@ test('source validation compares GitHub repository and ref separately', () => {
     {
       owned: false,
       current: false,
-      source: 'aswinsubhash/flutter-rules',
+      source: 'someone-else/flutter-rules',
       ref: 'v2.0.0',
       local: false,
     },
   );
+});
+
+test('ownership requires every recorded source field to match and never exposes credentials', () => {
+  const status = (entry, expected = 'aswinsubhash/flutter-rules#v2.0.0') => sourceStatus({ ref: 'v2.0.0', ...entry }, expected);
+  const ownUrl = 'https://github.com/aswinsubhash/flutter-rules.git';
+  assert.equal(status({ source: 'someone-else/flutter-rules', sourceUrl: ownUrl }).owned, false);
+  assert.equal(status({ source: 'someone-else/flutter-rules', sourceUrl: ownUrl }).source, 'someone-else/flutter-rules');
+  assert.equal(status({ source: 'aswinsubhash/flutter-rules', sourceUrl: 'https://github.com/someone-else/flutter-rules' }).owned, false);
+  assert.deepEqual([status({}).owned, status({}).source], [false, null]);
+  for (const sourceUrl of [
+    ownUrl,
+    'https://user:secret@github.com/aswinsubhash/flutter-rules.git',
+    'git@github.com:aswinsubhash/flutter-rules.git',
+    'ssh://git@github.com/aswinsubhash/flutter-rules',
+  ]) assert.equal(status({ sourceUrl }).current, true, sourceUrl);
+
+  for (const [source, printed] of [
+    ['https://secret-token@github.com/someone-else/rules.git', 'someone-else/rules'],
+    ['https://user:p@ss@gitlab.example.com/team/rules.git?private_token=secret', 'gitlab.example.com/team/rules'],
+    ['oauth2:secret@gitlab.example.com:team/rules.git', 'gitlab.example.com/team/rules'],
+  ]) assert.equal(status({ source }).source, printed);
 });
 
 test('Skills manager rejects malformed list JSON', () => {
@@ -491,6 +602,42 @@ test('explicit Claude install uses the adapter and warns about Devin', async () 
   }
 });
 
+test('Claude install first installs a missing or outdated shared skill', async () => {
+  for (const state of ['missing', 'outdated']) {
+    const home = tempHome();
+    const canonical = join(home, '.agents', 'skills', 'flutter-rules');
+    const claudePath = join(home, '.claude', 'skills', 'flutter-rules');
+    if (state === 'outdated') {
+      copyCanonical(home);
+      const skillPath = join(canonical, 'SKILL.md');
+      writeFileSync(skillPath, readFileSync(skillPath, 'utf8').replace(`version: "${packageVersion}"`, 'version: "1.0.0"'));
+    }
+    const list = JSON.stringify(state === 'missing' ? [] : [managerEntry('test-source')]);
+    const agents = [];
+    const runner = fakeRunner({
+      responses: [
+        { code: 0, stdout: list, stderr: '' },
+        { code: 0, stdout: '', stderr: '' },
+        { code: 0, stdout: '', stderr: '' },
+        { code: 0, stdout: JSON.stringify([managerEntry('test-source', ['Codex', 'Claude Code'])]), stderr: '' },
+      ],
+      onRun: ({ args }) => {
+        if (args[1] !== 'add') return;
+        const agent = args[args.indexOf('--agent') + 1];
+        agents.push(agent);
+        copyCanonical(home, agent === 'codex' ? canonical : claudePath);
+      },
+    });
+    try {
+      assert.equal(await runCli(['install', 'claude'], runOptions(home, runner)), 0, state);
+      assert.deepEqual(agents, ['codex', 'claude-code'], state);
+      assert.equal(inspectSkillDirectory(canonical, packageVersion).healthy, true, state);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+});
+
 test('explicit Claude install migrates an owned stale v1 copy', async () => {
   const home = tempHome();
   const canonical = copyCanonical(home);
@@ -594,7 +741,7 @@ test('install still refuses a registration from another repository', async () =>
   const options = runOptions(home, runner);
   options.env.FLUTTER_RULES_SKILL_SOURCE = 'aswinsubhash/flutter-rules#v2.0.0';
   try {
-    await assert.rejects(runCli(['install'], options), /Refusing to overwrite Flutter Rules registered from/);
+    await assert.rejects(runCli(['install'], options), /Refusing to overwrite Flutter Rules registered from someone-else\/flutter-rules#v2\.0\.0/);
     assert.equal(runner.calls.length, 1);
   } finally {
     rmSync(home, { recursive: true, force: true });
@@ -886,6 +1033,28 @@ test('legacy cleanup preserves non-user Claude scope and its marketplace', () =>
   }
 });
 
+test('real pinned Skills CLI installs Claude Code without a prior shared install', { timeout: 120_000 }, async () => {
+  const home = tempHome();
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, 'AppData', 'Roaming'),
+    FLUTTER_RULES_INSTALL_HOME: home,
+    FLUTTER_RULES_SKILL_SOURCE: repoRoot,
+    NO_COLOR: '1',
+    PATH: process.platform === 'win32' ? dirname(process.execPath) : '/usr/bin:/bin',
+  };
+  try {
+    assert.equal(await runCli(['install', 'claude'], { env, home, packageRoot: repoRoot, log: () => {}, error: () => {} }), 0);
+    for (const parent of ['.agents', '.claude']) {
+      assert.equal(inspectSkillDirectory(join(home, parent, 'skills', 'flutter-rules'), packageVersion).healthy, true, parent);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('real pinned Skills CLI lifecycle stays inside an isolated home', { timeout: 120_000 }, async () => {
   const home = tempHome();
   const env = {
@@ -910,7 +1079,7 @@ test('real pinned Skills CLI lifecycle stays inside an isolated home', { timeout
   try {
     assert.equal(await runCli(['install'], options), 0);
     const canonical = join(home, '.agents', 'skills', 'flutter-rules');
-    assert.equal(inspectSkillDirectory(canonical, packageVersion).healthy, true);
+    assert.deepEqual(inspectSkillDirectory(canonical, packageVersion, join(repoRoot, 'src', 'flutter-rules')).issues, []);
     assert.equal(existsSync(join(canonical, 'schemas', 'review-report.schema.json')), true);
     assert.equal(existsSync(join(canonical, 'scripts', 'render-review-report.mjs')), true);
     assert.equal(existsSync(join(canonical, 'assets', 'review-report.css')), true);

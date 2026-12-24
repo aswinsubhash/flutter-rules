@@ -40,10 +40,25 @@ Claude Code is optional. Install its integration explicitly when needed:
 npx @aswinsubhash/flutter-rules@latest install claude
 ```
 
-Preview an installation without changing anything:
+Preview an installation without installing or removing anything. The preview still
+runs read-only checks with the Skills CLI and, when they are installed, the Codex
+and Claude Code CLIs:
 
 ```bash
 npx @aswinsubhash/flutter-rules@latest install --dry-run
+```
+
+After installing, the installer verifies that the skill matches the content
+published in this npm package and fails when it differs. Local edits to an
+installed skill are replaced, with a warning that names the changed files.
+
+Installation uses the [Skills CLI](https://www.npmjs.com/package/skills), which
+sends an install event to its own service, including the skill name, source
+repository, target agents, and CLI version. Set `DISABLE_TELEMETRY=1` or `DO_NOT_TRACK=1` to turn
+this off:
+
+```bash
+DISABLE_TELEMETRY=1 npx @aswinsubhash/flutter-rules@latest install
 ```
 
 Users upgrading from v1 can run the same install command. Verified legacy
@@ -107,15 +122,15 @@ The report is designed to make review scope, actionable findings, and verificati
 limits easy to scan:
 
 <p align="center">
-  <img src="docs/assets/feature-review-overview.png" alt="Feature review report overview showing executive summary, review scope, and change impact" width="960">
+  <img src="https://raw.githubusercontent.com/aswinsubhash/flutter-rules/main/docs/assets/feature-review-overview.png" alt="Feature review report overview showing executive summary, review scope, and change impact" width="960">
 </p>
 
 <p align="center">
-  <img src="docs/assets/feature-review-findings.png" alt="Expanded feature review finding with evidence, remediation, verification, and affected files" width="960">
+  <img src="https://raw.githubusercontent.com/aswinsubhash/flutter-rules/main/docs/assets/feature-review-findings.png" alt="Expanded feature review finding with evidence, remediation, verification, and affected files" width="960">
 </p>
 
 <p align="center">
-  <img src="docs/assets/feature-review-validation.png" alt="Feature review validation results, passed checks, unverified areas, limitations, and classification reference" width="960">
+  <img src="https://raw.githubusercontent.com/aswinsubhash/flutter-rules/main/docs/assets/feature-review-validation.png" alt="Feature review validation results, passed checks, unverified areas, limitations, and classification reference" width="960">
 </p>
 
 A feature review does not modify application code or implement its findings.

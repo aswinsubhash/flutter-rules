@@ -1,6 +1,6 @@
 {
   "name": "@aswinsubhash/flutter-rules",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Universal installer for the Flutter Rules agent skill.",
   "type": "module",
   "bin": {
@@ -16,7 +16,6 @@
     "src/flutter-rules/scripts/*.mjs",
     "src/flutter-rules/assets/*.css",
     "src/flutter-rules/assets/*.js",
-    "docs/assets/*.png",
     "LICENSE",
     "README.md"
   ],
@@ -50,7 +49,7 @@
     "agent-skills"
   ],
   "dependencies": {
-    "cross-spawn": "7.0.6",
+    "cross-spawn": "7.1.2",
     "skills": "1.5.15"
   }
 }

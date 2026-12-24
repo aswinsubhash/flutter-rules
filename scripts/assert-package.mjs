@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { skillFiles } from '../lib/skill-inspector.mjs';
 
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 const result = spawnSync(npmCommand, ['pack', '--dry-run', '--json'], {
@@ -47,6 +48,9 @@ const required = [
   'LICENSE',
 ];
 
+// The installer compares the installed skill with this package, so no skill file may be left out.
+for (const file of skillFiles('src/flutter-rules')) required.push(`src/flutter-rules/${file}`);
+
 for (const file of required) assert.ok(files.includes(file), `Package is missing ${file}`);
 
 const allowed = (file) =>
@@ -60,8 +64,7 @@ const allowed = (file) =>
   /^src\/flutter-rules\/references\/[^/]+\.md$/.test(file) ||
   /^src\/flutter-rules\/schemas\/[^/]+\.json$/.test(file) ||
   /^src\/flutter-rules\/scripts\/[^/]+\.mjs$/.test(file) ||
-  /^src\/flutter-rules\/assets\/[^/]+\.(css|js)$/.test(file) ||
-  /^docs\/assets\/[^/]+\.png$/.test(file);
+  /^src\/flutter-rules\/assets\/[^/]+\.(css|js)$/.test(file);
 
 for (const file of files) assert.ok(allowed(file), `Unexpected package file ${file}`);
 console.log(`Package contents verified (${files.length} files).`);

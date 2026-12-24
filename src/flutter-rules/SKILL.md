@@ -5,7 +5,7 @@ compatibility: Codex, Claude Code, Cursor, and Devin. Flutter and Dart tooling a
 disable-model-invocation: true
 metadata:
   author: aswinsubhash
-  version: "2.0.3"
+  version: "2.0.4"
 ---
 
 # Flutter Rules
@@ -16,18 +16,20 @@ metadata:
 2. Read only the reference files relevant to the task; use the References
    section below to determine their scope.
 3. When creating or modifying tests, read and follow every mandatory placement,
-   Bloc/Cubit, exception, and automated validation requirement in
-   `references/testing.md`.
+   failure-proof, Bloc/Cubit, exception, automated validation, and full-suite
+   requirement in `references/testing.md`.
 4. Apply relevant rules only to code required by the current task. Do not
    modify unrelated code or retrofit untouched legacy code.
 5. Prefer existing project conventions and helpers over new abstractions.
 6. Do not move files, reorganize features, add dependencies, or make
    architecture-wide changes unless required by the task or approved by the
-   user. Test moves required by `references/testing.md` need no separate approval.
+   user. Test moves required by `references/testing.md` and the `bloc_test` dev
+   dependency required by `references/state.md` need no separate approval.
 7. Follow the mandatory analysis policy in `references/quality.md` after
    implementation or refactoring. The work is done when the changes add zero
-   analyzer issues and, if Dart tests were touched, the test-policy validation
-   in `references/testing.md` passes.
+   analyzer issues and, if Dart tests were touched, the failure proof,
+   test-policy validation, and full-suite run in `references/testing.md` are
+   complete.
 
 For a plan, question, or audit request, apply the same references and report
 without editing files.
@@ -37,13 +39,14 @@ without editing files.
 When the user asks to review an implemented feature, follow
 `references/review.md`. Generate and open the required report for every such
 review. The review must not modify application code; wait for the user to
-choose any remediation after reading the report.
+choose any remediation after reading the report. The only exception is a review
+and fix loop that the user asked for, as defined in `references/review.md`.
 
 ## References
 
 - `references/dart.md`: Dart rules beyond Effective Dart and analyzer lints: formatting, imports, constructor encapsulation, async and error handling.
 - `references/dart3.md`: Dart 3 branching, patterns, records, sealed classes, and class modifiers.
-- `references/testing.md`: test value, mandatory mirrored placement, automated policy validation, behavior-focused assertions, naming, cleanup, and test-type selection.
+- `references/testing.md`: test value, failure proof, native plugin flows, mandatory mirrored placement, automated policy validation, behavior-focused assertions, naming, cleanup, test-type selection, and layout and text-scale tests.
 - `references/architecture.md`: default project layout, dependency direction, feature boundaries, Result/Failure/Exception flow, DI, persistence and secret handling, import hygiene, barrel policy, architecture definition of done.
 - `references/ui.md`: page composition, RTL, accessibility, global loading, colors, image assets, ScreenUtil, headers, text fields, and widget method ordering.
 - `references/localization.md`: app-owned localization, ARB versus `AppStrings`, backend message ownership, reusable package boundaries, and language controls.

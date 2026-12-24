@@ -28,10 +28,14 @@ enum AppEnvironment {
   - constructor accepts optional `Dio? dio` and `String? baseUrl`
   - exposes `Dio get dio`
   - uses the project's connect/receive/send timeouts, defaulting to 60 seconds when none are defined
-  - adds full request and response logging, including headers and bodies, only
-    inside `if (kDebugMode)`, with non-production credentials and data, and to a
+  - adds request and response logging only inside `if (kDebugMode)` and to a
     local console only; never forwards these logs to monitoring, and disables
     HTTP logging in profile and release modes
+  - redacts secrets before logging, because a debug build can be signed in to a
+    real account: the `Authorization`, `Cookie`, and `Set-Cookie` headers, any
+    other header that carries a credential, and token, password, and one-time
+    code fields in request and response bodies and query parameters. When a body
+    cannot be redacted reliably, log its size or type instead of its content
   - supports `get`, `post`, `put`, `patch`, and `delete`
   - supports `CancelToken` and progress callbacks where Dio supports them
   - extracts a response body `message` only when the feature's existing API and

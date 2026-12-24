@@ -25,12 +25,15 @@ const CHANGE_KIND_LABELS = {
 };
 const BASIS_TYPES = ['flutter-rule', 'requirement', 'correctness', 'security', 'testing'];
 const VALIDATION_STATUSES = ['passed', 'failed', 'blocked', 'not-run'];
+const SCOPE_COLLAPSE_LIMIT = 12;
+const UTC_TIMESTAMP = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?Z$/;
 const SECRET_PATTERNS = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
   /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/i,
   /\bsk-[A-Za-z0-9_-]{16,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}/,
 ];
 
 function fail(path, message) {
@@ -86,9 +89,25 @@ function pathListAt(value, path, options) {
   return values;
 }
 
+function isJwtHeader(value) {
+  try {
+    return typeof JSON.parse(Buffer.from(value, 'base64url').toString('utf8'))?.alg === 'string';
+  } catch {
+    return false;
+  }
+}
+
+// Decodes possible JSON Web Token headers, so short payloads, spaced JSON and tokens
+// wrapped over several lines are found too. Base64 of a JSON object starts with "ew" or "ey".
+function containsJwt(text) {
+  return [text, text.replace(/\s*\n\s*/g, '')].some((candidate) =>
+    [...candidate.matchAll(/[A-Za-z0-9_-]{10,}(?=\.[A-Za-z0-9_-])/g)].some(([run]) =>
+      [...run.matchAll(/e[wy]/g)].some(({ index }) => isJwtHeader(run.slice(index)))));
+}
+
 function rejectSecrets(value, path = '$') {
   if (typeof value === 'string') {
-    if (SECRET_PATTERNS.some((pattern) => pattern.test(value))) fail(path, 'appears to contain a secret; redact it before rendering');
+    if (SECRET_PATTERNS.some((pattern) => pattern.test(value)) || containsJwt(value)) fail(path, 'appears to contain a secret; redact it before rendering');
     return;
   }
   if (Array.isArray(value)) {
@@ -128,8 +147,9 @@ export function validateReviewReport(report) {
     stringAt(metadata[key], `$.metadata.${key}`);
   }
   stringAt(metadata.generatedAt, '$.metadata.generatedAt');
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(metadata.generatedAt)
-    || Number.isNaN(Date.parse(metadata.generatedAt))) {
+  // Date.parse moves days that do not exist, such as February 30, into the next month.
+  if (!UTC_TIMESTAMP.test(metadata.generatedAt)
+    || new Date(metadata.generatedAt).toISOString().slice(0, 10) !== metadata.generatedAt.slice(0, 10)) {
     fail('$.metadata.generatedAt', 'must be a valid UTC ISO 8601 timestamp');
   }
   pathListAt(metadata.scope, '$.metadata.scope', { required: true });
@@ -247,6 +267,46 @@ function list(values, className = 'bullets') {
   return `<ul class="${className}">${values.map((value) => `<li>${escapeHtml(value)}</li>`).join('')}</ul>`;
 }
 
+// Offers a line break after each slash so that long paths wrap between segments.
+function pathHtml(value) {
+  return escapeHtml(value).replaceAll('/', '/<wbr>');
+}
+
+function fileList(values) {
+  return `<ul class="file-tree-list">${values.map((value) => `<li>${pathHtml(value)}</li>`).join('')}</ul>`;
+}
+
+function metadataLine({ project, branch, baseline, target, generatedAt, rulesVersion }) {
+  return `<p class="hero-meta">${[
+    project,
+    branch,
+    `${baseline} → ${target}`,
+    `${generatedAt.slice(0, 10)} ${generatedAt.slice(11, 16)} UTC`,
+    `Rules ${rulesVersion}`,
+  ].map((value) => `<span>${escapeHtml(value)}</span>`).join(' ')}</p>`;
+}
+
+// The page forbids inline styles, so segment sizes are SVG attributes.
+function severityBar(counts) {
+  const present = SEVERITIES.filter((severity) => counts[severity] > 0);
+  const total = present.reduce((sum, severity) => sum + counts[severity], 0);
+  const gap = 0.5;
+  let x = 0;
+  const segments = present.map((severity) => {
+    const width = (counts[severity] / total) * (100 - gap * (present.length - 1));
+    const segment = `<rect class="${severity}" x="${x.toFixed(2)}" width="${width.toFixed(2)}" height="8"/>`;
+    x += width + gap;
+    return segment;
+  });
+  const label = SEVERITIES.map((severity) => `${counts[severity]} ${severity}`).join(', ');
+  return `<svg class="severity-bar" viewBox="0 0 100 8" preserveAspectRatio="none" role="img" aria-label="Findings by severity: ${label}">${segments.join('') || '<rect class="track" width="100" height="8"/>'}</svg>`;
+}
+
+function scopeFiles(scope) {
+  if (scope.length <= SCOPE_COLLAPSE_LIMIT) return fileList(scope);
+  return `<details class="scope-details"><summary>Show all ${scope.length} files</summary>${fileList(scope)}</details>`;
+}
+
 function searchIndex(finding) {
   return [
     finding.id,
@@ -281,7 +341,7 @@ function findingCard(finding) {
     return `<div class="evidence-box">
       <div class="evidence-header">
         <svg class="file-icon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3.75 1.5a.25.25 0 0 0-.25.25v12.5c0 .138.112.25.25.25h8.5a.25.25 0 0 0 .25-.25V6H9.75A1.75 1.75 0 0 1 8 4.25V1.5H3.75Zm5.75.56v2.19c0 .138.112.25.25.25h2.19L9.5 2.06ZM2 1.75C2 .784 2.784 0 3.75 0h5.586a1.75 1.75 0 0 1 1.237.513l3.414 3.414c.328.328.513.773.513 1.237v9.086A1.75 1.75 0 0 1 12.75 16h-9A1.75 1.75 0 0 1 2 14.25V1.75Z"/></svg>
-        <code class="evidence-file">${escapeHtml(item.file)}</code>
+        <code class="evidence-file">${pathHtml(item.file)}</code>
         <span class="evidence-lines">L${escapeHtml(lines)}</span>
       </div>
       <div class="evidence-content">
@@ -291,7 +351,7 @@ function findingCard(finding) {
     </div>`;
   }).join('');
 
-  return `<details class="finding-card severity-${finding.severity}" id="${escapeHtml(finding.id)}" data-finding data-severity="${finding.severity}" data-risk="${finding.riskTier}" data-effort="${finding.effort}" data-status="${finding.status}" data-haystack="${escapeHtml(searchIndex(finding))}">
+  return `<details class="finding-card severity-${finding.severity}" id="finding-${escapeHtml(finding.id)}" data-finding data-severity="${finding.severity}" data-risk="${finding.riskTier}" data-effort="${finding.effort}" data-status="${finding.status}" data-haystack="${escapeHtml(searchIndex(finding))}">
     <summary class="finding-summary">
       <div class="finding-badge-rail">
         <span class="severity-badge ${finding.severity}">${escapeHtml(finding.severity)}</span>
@@ -346,6 +406,14 @@ function findingCard(finding) {
             </div>
             <p>${escapeHtml(finding.verification)}</p>
           </div>
+          <div class="finding-block">
+            <h4 class="block-title">Rule & Basis</h4>
+            <div class="basis-box">
+              <span class="basis-type-badge">${escapeHtml(finding.basis.type.replaceAll('-', ' '))}</span>
+              <div class="basis-ref">${escapeHtml(finding.basis.reference)}</div>
+              <p class="basis-desc">${escapeHtml(finding.basis.rationale)}</p>
+            </div>
+          </div>
         </div>
         <aside class="finding-sidebar-col">
           <div class="sidebar-section">
@@ -354,19 +422,11 @@ function findingCard(finding) {
           </div>
           <div class="sidebar-section">
             <h4 class="sidebar-title">Affected Files</h4>
-            ${list(finding.affectedFiles, 'file-tree-list')}
+            ${fileList(finding.affectedFiles)}
           </div>
           <div class="sidebar-section">
             <h4 class="sidebar-title">Relevant Changes</h4>
             ${list(finding.relevantChanges, 'change-list')}
-          </div>
-          <div class="sidebar-section">
-            <h4 class="sidebar-title">Rule & Basis</h4>
-            <div class="basis-box">
-              <span class="basis-type-badge">${escapeHtml(finding.basis.type.replaceAll('-', ' '))}</span>
-              <div class="basis-ref">${escapeHtml(finding.basis.reference)}</div>
-              <p class="basis-desc">${escapeHtml(finding.basis.rationale)}</p>
-            </div>
           </div>
         </aside>
       </div>
@@ -425,13 +485,13 @@ export function renderReviewReport(report, {
     <h3 class="change-summary">${escapeHtml(change.summary)}</h3>
     <div class="change-details-grid">
       <div><span class="meta-label">Modules</span>${list(change.modules, 'tag-list')}</div>
-      <div><span class="meta-label">Files</span>${list(change.files, 'file-tree-list')}</div>
+      <div><span class="meta-label">Files</span>${fileList(change.files)}</div>
     </div>
   </article>`, 'No direct or affected changes were recorded.');
 
   const validations = report.validations.length ? `<div class="table-container"><table>
-    <thead><tr><th>Check Name</th><th>Status</th><th>Command</th><th>Outcome</th></tr></thead>
-    <tbody>${report.validations.map((validation) => `<tr>
+    <thead><tr><th scope="col">Check</th><th scope="col">Status</th><th scope="col">Command</th><th scope="col">Outcome</th></tr></thead>
+    <tbody>${report.validations.map((validation) => `<tr class="row-${validation.status}">
       <td class="check-name-cell"><strong>${escapeHtml(validation.name)}</strong></td>
       <td><span class="status-indicator status-${validation.status}">${escapeHtml(validation.status.replaceAll('-', ' '))}</span></td>
       <td>${'command' in validation ? `<code class="command-tag">${escapeHtml(validation.command)}</code>` : '<span class="muted-dash">—</span>'}</td>
@@ -440,7 +500,7 @@ export function renderReviewReport(report, {
   </table></div>` : '<p class="notice">No validation commands were recorded. This must not be interpreted as a pass.</p>';
 
   const passedChecks = sectionCards(report.passedChecks, (check) => `<article class="pass-card"><div class="pass-icon"><svg viewBox="0 0 16 16" fill="currentColor"><path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z"/></svg></div><div><h3>${escapeHtml(check.title)}</h3><p>${escapeHtml(check.evidence)}</p></div></article>`, 'No passed checks were recorded.');
-  const unverified = sectionCards(report.unverifiedAreas, (area) => `<article class="context-card"><h3>${escapeHtml(area.title)}</h3><p>${escapeHtml(area.reason)}</p>${area.files.length ? `<div class="context-files-block"><span class="meta-label">Files</span>${list(area.files, 'file-tree-list')}</div>` : '<p class="context-empty-note">No specific files identified.</p>'}</article>`, 'No unverified areas were recorded.');
+  const unverified = sectionCards(report.unverifiedAreas, (area) => `<article class="context-card"><h3>${escapeHtml(area.title)}</h3><p>${escapeHtml(area.reason)}</p>${area.files.length ? `<div class="context-files-block"><span class="meta-label">Files</span>${fileList(area.files)}</div>` : '<p class="context-empty-note">No specific files identified.</p>'}</article>`, 'No unverified areas were recorded.');
   const limitations = report.metadata.limitations.length
     ? `<div class="limitations-card">${list(report.metadata.limitations, 'bullet-list')}</div>`
     : '<p class="empty">No review limitations were recorded.</p>';
@@ -485,10 +545,9 @@ export function renderReviewReport(report, {
   </div>
 
   <header class="shell hero-header">
-    <div class="header-badge-row">
-      <span class="status-kicker">Automated Code Review Report</span>
-    </div>
+    <p class="status-kicker">Automated Code Review Report</p>
     <h1 class="hero-title">${escapeHtml(report.metadata.feature)}</h1>
+    ${metadataLine(report.metadata)}
     <p class="hero-rationale">${escapeHtml(report.summary.rationale)}</p>
   </header>
 
@@ -499,32 +558,35 @@ export function renderReviewReport(report, {
         <div class="verdict-title">${escapeHtml(report.summary.releaseRecommendation.replaceAll('-', ' '))}</div>
         <p class="verdict-sub">${confirmed.length} confirmed issue${confirmed.length === 1 ? '' : 's'} · ${needsVerification.length} requiring verification</p>
       </div>
-      <div class="metrics-grid">
-        ${SEVERITIES.map((severity) => `<div class="metric-card ${severity}"><div class="metric-num">${counts[severity]}</div><div class="metric-label">${severity}</div></div>`).join('')}
-        <div class="metric-card scope-metric"><div class="metric-num">${report.metadata.scope.length}</div><div class="metric-label">Files Checked</div></div>
-        <div class="metric-card test-metric"><div class="metric-num">${report.validations.filter((v) => v.status === 'passed').length}/${report.validations.length}</div><div class="metric-label">Checks Passed</div></div>
+      <div class="verdict-data">
+        ${severityBar(counts)}
+        <div class="metrics-grid">
+          ${SEVERITIES.map((severity) => `<div class="metric-card ${severity}${counts[severity] ? '' : ' is-zero'}"><div class="metric-num">${counts[severity]}</div><div class="metric-label">${severity}</div></div>`).join('')}
+        </div>
+        <p class="verdict-facts"><span><b>${report.metadata.scope.length}</b> file${report.metadata.scope.length === 1 ? '' : 's'} checked</span> <span><b>${report.validations.filter((v) => v.status === 'passed').length} of ${report.validations.length}</b> validation checks passed</span></p>
       </div>
     </div>`)}
 
-    ${section('scope', 'Review Scope', 'Directly changed files and their immediate dependency radius.', `<div class="scope-card"><div class="scope-header">Target Files (${report.metadata.scope.length})</div>${list(report.metadata.scope, 'file-tree-list')}</div>`, report.metadata.scope.length)}
+    ${section('scope', 'Review Scope', 'Directly changed files and their immediate dependency radius.', `<div class="scope-card">${scopeFiles(report.metadata.scope)}</div>`, report.metadata.scope.length)}
 
     ${section('change-impact', 'Change Impact', 'Direct edits and related dependency surfaces reviewed.', changes, report.changes.length)}
 
     ${section('findings', 'Findings', 'Review, analyze evidence, and determine follow-up actions.', `${report.findings.length ? `<div class="filters-panel" role="search" aria-label="Filter findings">
         <div class="search-wrap">
           <svg viewBox="0 0 16 16" fill="currentColor" class="search-icon"><path d="M10.68 11.74a6 6 0 0 1-7.922-8.982 6 6 0 0 1 8.982 7.922l3.04 3.04a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215ZM11.5 7a4.499 4.499 0 1 0-8.997 0A4.499 4.499 0 0 0 11.5 7Z"/></svg>
-          <input type="search" data-filter="search" placeholder="Search findings by title, file, module, or code...">
+          <input type="search" data-filter="search" aria-label="Search findings" placeholder="Search findings by title, file, module, or code...">
         </div>
         <div class="filter-controls">
-          <select data-filter="severity"><option value="">Severity: All</option>${optionList(SEVERITIES)}</select>
-          <select data-filter="risk"><option value="">Risk: All</option>${optionList(RISKS)}</select>
-          <select data-filter="effort"><option value="">Effort: All</option>${optionList(EFFORTS)}</select>
-          <select data-filter="status"><option value="">Status: All</option>${optionList(FINDING_STATUSES)}</select>
+          <select data-filter="severity" aria-label="Filter by severity"><option value="">Severity: All</option>${optionList(SEVERITIES)}</select>
+          <select data-filter="risk" aria-label="Filter by risk tier"><option value="">Risk: All</option>${optionList(RISKS)}</select>
+          <select data-filter="effort" aria-label="Filter by effort"><option value="">Effort: All</option>${optionList(EFFORTS)}</select>
+          <select data-filter="status" aria-label="Filter by status"><option value="">Status: All</option>${optionList(FINDING_STATUSES)}</select>
         </div>
         <div class="toolbar-actions">
           <button type="button" class="toolbar-btn" data-expand-all>Expand all</button>
           <button type="button" class="toolbar-btn" data-collapse-all>Collapse all</button>
         </div>
+        <p class="result-count" data-result-count aria-live="polite">Showing ${report.findings.length} of ${report.findings.length}</p>
       </div>` : ''}
       ${confirmed.length ? `<div data-finding-group class="findings-group-wrapper"><div class="group-title-bar">Confirmed Issues <span class="group-count">(${confirmed.length})</span></div>${confirmed.map(findingCard).join('')}</div>` : confirmedEmpty}
       ${needsVerification.length ? `<div data-finding-group class="findings-group-wrapper"><div class="group-title-bar">Needs Verification <span class="group-count">(${needsVerification.length})</span></div>${needsVerification.map(findingCard).join('')}</div>` : ''}
@@ -542,7 +604,7 @@ export function renderReviewReport(report, {
       <div class="guide-tile"><div class="guide-title">Severity</div><p>Impact severity: <b>Critical</b> (blocker/data-loss), <b>High</b> (major flaw), <b>Medium</b> (partial issue), <b>Low</b> (minor/polish).</p></div>
       <div class="guide-tile"><div class="guide-title">Risk Tier</div><p>Release urgency: <b>R1</b> (Must fix now), <b>R2</b> (Fix before merge), <b>R3</b> (Next cycle), <b>R4</b> (Backlog/Optional).</p></div>
       <div class="guide-tile"><div class="guide-title">Confidence</div><p>Confidence score: <b>High</b> (definitive proof), <b>Medium</b> (probable issue), <b>Low</b> (heuristic/speculative).</p></div>
-      <div class="guide-tile"><div class="guide-title">Effort</div><p>Estimated remediation scope: <b>XS</b> (&lt;10m), <b>S</b> (&lt;1h), <b>M</b> (1-4h), <b>L</b> (1-2d), <b>XL</b> (multi-day refactor).</p></div>
+      <div class="guide-tile"><div class="guide-title">Effort</div><p>Relative remediation scope, not a time estimate: <b>XS</b> (one small local edit), <b>S</b> (one function or file), <b>M</b> (several files in one module), <b>L</b> (crosses modules), <b>XL</b> (architecture-level refactor).</p></div>
     </div>`)}
   </main>
 
