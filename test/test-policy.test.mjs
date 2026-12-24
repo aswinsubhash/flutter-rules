@@ -511,6 +511,22 @@ test('a shared fixture has the value that reaches each test', () => {
       assert.deepEqual(inTest(`final states = ${stream}; expectLater(states, emits(1));`), flagged, stream);
     }
 
+    // A cascade listens to the stream but still has the stream as its value.
+    for (const cascade of [
+      'cubit.stream..listen(use)',
+      'cubit.stream..where((state) => state > 0).listen(use)',
+      '(cubit.stream..where(test).listen(use)..map(next).first)',
+      'cubit.stream?..skip(1).listen(use)',
+    ]) {
+      assert.deepEqual(inWidgetTest(`final states = ${cascade}; expect(states.isBroadcast, isTrue);`), [], cascade);
+      assert.deepEqual(inWidgetTest(`final states = ${cascade}; expect(await states.first, 1);`), flagged, cascade);
+      assert.deepEqual(inTest(`final states = ${cascade};`), flagged, cascade);
+    }
+    assert.deepEqual(inWidgetTest('expect((cubit.stream..skip(1).listen(use)).isBroadcast, isTrue);'), []);
+    assert.deepEqual(inTest('expect((cubit.stream..skip(1).listen(use)).isBroadcast, isTrue);'), flagged);
+    assert.deepEqual(inWidgetTest('final state = await (cubit.stream..listen(use)).first; expect(state.runtimeType, LoggedIn);'), flagged);
+    assert.deepEqual(inTest('final states = cubit.stream..hashCode; use(states);'), []);
+
     // The blocTest exemption covers what blocTest reads, not later uses of the same stream.
     const asserted = "test('emits', () { expectLater(states, emits(1)); });";
     assert.deepEqual(lazy('final states = cubit.stream;', verify('use(states.isBroadcast);') + asserted), flagged);

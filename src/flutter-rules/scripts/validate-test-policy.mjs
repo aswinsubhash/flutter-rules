@@ -633,8 +633,12 @@ function expressionBefore(file, position) {
 
 // Lists the members that are used on the expression between start and end, such as "skip"
 // and "listen" in ".skip(1).listen(...)". Parentheses around the expression are followed.
+// Section 0 is the expression itself. Every ".." starts a cascade section, which works on
+// the same receiver without changing the value of the expression.
 function membersAfter({ code, pairs }, start, end) {
   const members = [];
+  let section = 0;
+  let cascades = 0;
   const link = /\s*[!?]?\.(\.?)(\w+)(?:<[^;(){}]*>(?=\s*\())?/y;
   const cast = /\s*[!?]?\s+as\s+[\w.]+(?:<[^;(){}]*>)?\??/y;
   let index = end;
@@ -642,7 +646,8 @@ function membersAfter({ code, pairs }, start, end) {
     link.lastIndex = index;
     const match = link.exec(code);
     if (match) {
-      members.push({ name: match[2], isCascade: match[1] === '.' });
+      if (match[1]) section = cascades += 1;
+      members.push({ name: match[2], section });
       index = link.lastIndex;
       if (code[index] === '(') index = (pairs.get(index) ?? code.length) + 1;
       continue;
@@ -658,6 +663,7 @@ function membersAfter({ code, pairs }, start, end) {
     const callee = codeBefore(code, open);
     if (/[\w>]$/.test(callee) && !/\b(?:await|return)$/.test(callee)) break;
     index = close + 1;
+    section = 0;
   }
   return members;
 }
@@ -667,17 +673,22 @@ function membersAfter({ code, pairs }, start, end) {
 // call path on which the expression runs. isStream is false once a variable holds a state.
 function isReadManually(file, start, end, path, seen, isStream = true) {
   const { code } = file;
-  // The first member that does not return another stream decides what the expression yields.
-  const result = isStream ? membersAfter(file, start, end).find(({ name }) => STREAM_READERS.has(name) || STREAM_PROPERTIES.has(name)) : null;
+  // In each section, the first member that does not return another stream decides the result.
+  const results = new Map();
+  for (const { name, section } of isStream ? membersAfter(file, start, end) : []) {
+    if (!results.has(section) && (STREAM_READERS.has(name) || STREAM_PROPERTIES.has(name))) results.set(section, name);
+  }
+  const isRead = [...results.values()].some((name) => STREAM_READERS.has(name));
   // Properties of the stream itself say nothing about the states that it emits.
-  if (result && STREAM_PROPERTIES.has(result.name)) return false;
+  const isProperty = STREAM_PROPERTIES.has(results.get(0));
   const testKind = callAround(file, path, 'blocTest|testWidgets|test')?.name;
   const before = codeBefore(code, start);
   if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)
-    && testKind !== 'blocTest') return true;
+    && testKind !== 'blocTest' && !isProperty) return true;
   // Code in blocTest may read the stream, and a widget test may wait for a state without asserting it.
   const mayWait = testKind === 'blocTest' || testKind === 'testWidgets' || (!testKind && file.widgetOnly);
-  if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || result)) return true;
+  if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) && !isProperty || isRead)) return true;
+  if (isProperty) return false;
 
   const alias = before.match(/\b(\w+)\s*=\s*(?:await\b\s*)?(?:\(\s*)*$/);
   if (!alias) return false;
@@ -694,7 +705,7 @@ function isReadManually(file, start, end, path, seen, isStream = true) {
   if (!write || seen.has(write)) return false;
   seen.add(write);
   return (readsOf(file, name, declaration).get(write) ?? [])
-    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen, isStream && (!result || result.isCascade)));
+    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen, isStream && !results.has(0)));
 }
 
 // Finds a manual assertion on a Bloc/Cubit stream outside blocTest, such as
