@@ -375,6 +375,34 @@ test('a shared fixture has the value that reaches each test', () => {
     assert.deepEqual(codes(`${fixture}test('a', () { ${cubit} use(states); ${repository} expectLater(states, emits(1)); });`), []);
     assert.deepEqual(codes(`${fixture}test('a', () { ${repository} use(states); ${cubit} expectLater(states, emits(1)); });`), flagged);
 
+    // Callbacks run by phase and registration order, not by their position in the file.
+    const setUp = (body) => `setUp(() { ${body} });\n`;
+    const assertsNow = "test('emits', () { expectLater(states!, emits(1)); });\n";
+    assert.deepEqual(codes(`${fixture}${setUp(cubit)}tearDown(() { states = null; });\n${assertsNow}`), flagged);
+    assert.deepEqual(codes(`${fixture}${setUp(repository)}${assertsNow}tearDown(() { ${cubit} });\n`), []);
+    assert.deepEqual(codes(`${fixture}${setUp(repository)}${assertsNow}${setUp(cubit)}`), flagged);
+    assert.deepEqual(codes(`${fixture}${setUp(cubit)}${assertsNow}${setUp(repository)}`), []);
+    assert.deepEqual(codes(`${fixture}${setUp(cubit)}${assertsNow}setUpAll(() { ${repository} });\n`), flagged);
+
+    // A value that is derived from the stream still counts as the stream.
+    const inTest = (body) => codes(`test('a', () { ${body} });`);
+    assert.deepEqual(inTest('var states = cubit.stream; states = states.skip(1); expectLater(states, emits(1));'), flagged);
+    assert.deepEqual(inTest('var states = cubit.stream; states = repository.stream; expectLater(states, emits(1));'), []);
+    assert.deepEqual(codes(`${fixture}${setUp(cubit)}${setUp('states = states.skip(1);')}${asserts}`), flagged);
+
+    // A helper is judged by the tests that use it.
+    const arrow = 'Future<void> check() => expectLater(states, emits(1));\n';
+    const block = 'Future<void> check() async { await expectLater(states, emits(1)); }\n';
+    for (const helper of [arrow, block]) {
+      const usesHelper = "test('emits', check);";
+      assert.deepEqual(codes(fixture + helper + group(cubit, usesHelper)), flagged);
+      assert.deepEqual(codes(fixture + helper + group(cubit, waits) + group(repository, usesHelper)), []);
+      assert.deepEqual(codes(fixture + helper + group(cubit, waits) + group(repository, "test('emits', () => check());")), []);
+    }
+    const wait = 'Future<void> settle() async { await cubit.stream.first; }\n';
+    assert.deepEqual(codes(`${wait}testWidgets('a', (tester) async { await settle(); });\ntest('b', () {});`), []);
+    assert.deepEqual(codes(`${wait}test('a', () async { await settle(); });`), flagged);
+
     const subject = "test('emits', () { expectLater(sut.stream, emits(1)); });";
     assert.deepEqual(codes(`late final sut;\n${group('sut = LoginCubit();', "test('state', () { expect(sut.state, 1); });")}${group('sut = FakeRepository();', subject)}`), []);
     assert.deepEqual(codes(`late final sut;\n${group('sut = FakeRepository();', '')}${group('sut = LoginCubit();', subject)}`), flagged);
