@@ -340,11 +340,44 @@ test('widget tests beside a blocTest may wait for a state but not assert it', ()
     };
     const wait = 'await cubit.stream.first; await tester.pump(); expect(find.text("Logged in"), findsOneWidget);';
     assert.deepEqual(codes(`testWidgets('renders', (tester) async { ${wait} });\ntest('other', () {});`), []);
+    const gate = 'final state = await cubit.stream.first; if (state is LoggedIn) await tester.pump(); expect(find.text("Logged in"), findsOneWidget);';
+    assert.deepEqual(codes(`testWidgets('gates', (tester) async { ${gate} });\ntest('other', () {});`), []);
     assert.deepEqual(codes(`test('waits', () async { ${wait} });`), ['BLOC_TEST_MANUAL']);
     for (const assertion of [
       'expect(await cubit.stream.first, LoggedIn());',
       'final states = cubit.stream; await expectLater(states, emits(1));',
+      'final state = await cubit.stream.first; expect(state, isA<LoggedIn>());',
+      'final first = cubit.stream.first; expect(await first, 1);',
     ]) assert.deepEqual(codes(`testWidgets('asserts', (tester) async { ${assertion} });`), ['BLOC_TEST_MANUAL'], assertion);
+  });
+});
+
+test('a shared fixture has the value that reaches each test', () => {
+  withProject({ blocTest: true }, (root) => {
+    write(root, blocProduction, 'class LoginBloc {}\n');
+    const codes = (tests) => {
+      write(root, blocTestPath, `${blocImport}import 'package:bloc_test/bloc_test.dart';\nvoid main() {\n  blocTest<LoginBloc, LoginState>('loads', build: () => LoginBloc());\n${tests}\n}\n`);
+      return validate(root, [blocTestPath]).errors.map(({ code }) => code);
+    };
+    const flagged = ['BLOC_TEST_MANUAL'];
+    const asserts = "test('emits', () { expectLater(states, emits(1)); });";
+    const waits = "testWidgets('renders', (tester) async { await states.first; });";
+    const group = (setup, tests) => `group('g', () { setUp(() { ${setup} }); ${tests} });\n`;
+    const [cubit, repository] = ['states = cubit.stream;', 'states = repository.stream;'];
+    const fixture = 'late Stream<int> states;\n';
+
+    assert.deepEqual(codes(fixture + group(cubit, waits) + group(repository, asserts)), []);
+    assert.deepEqual(codes(fixture + group(repository, asserts) + group(cubit, waits)), []);
+    assert.deepEqual(codes(fixture + group(cubit, asserts) + group(repository, waits)), flagged);
+    assert.deepEqual(codes(`${fixture}setUp(() { ${cubit} });\n${group('other();', asserts)}`), flagged);
+    assert.deepEqual(codes(`${fixture}setUp(() { ${cubit} });\n${group(repository, asserts)}`), []);
+    assert.deepEqual(codes(`${fixture}${asserts}\nsetUp(() { ${cubit} });`), flagged);
+    assert.deepEqual(codes(`${fixture}test('a', () { ${cubit} use(states); ${repository} expectLater(states, emits(1)); });`), []);
+    assert.deepEqual(codes(`${fixture}test('a', () { ${repository} use(states); ${cubit} expectLater(states, emits(1)); });`), flagged);
+
+    const subject = "test('emits', () { expectLater(sut.stream, emits(1)); });";
+    assert.deepEqual(codes(`late final sut;\n${group('sut = LoginCubit();', "test('state', () { expect(sut.state, 1); });")}${group('sut = FakeRepository();', subject)}`), []);
+    assert.deepEqual(codes(`late final sut;\n${group('sut = FakeRepository();', '')}${group('sut = LoginCubit();', subject)}`), flagged);
   });
 });
 

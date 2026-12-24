@@ -191,6 +191,44 @@ function visibleDeclaration(file, name, position) {
       || right.index - left.index)[0];
 }
 
+// Finds the closest enclosing call of one of the named functions.
+function enclosingCall({ code, enclosing }, position, names) {
+  const pattern = new RegExp(String.raw`\b(${names})\s*(?:<[^;(){}]*>)?$`);
+  for (let start = enclosing[position]; start >= 0; start = enclosing[start]) {
+    const match = code[start] === '(' ? codeBefore(code, start).match(pattern) : null;
+    if (match) return { name: match[1], start };
+  }
+  return null;
+}
+
+// Lists the assignments to a declared variable with the test or group that each one serves.
+// An assignment in setUp serves the group around it, or the whole file.
+function assignmentsOf(file, name, declaration) {
+  if (!declaration.assignments) {
+    const offset = Math.max(0, declaration.scope[0]);
+    const pattern = new RegExp(String.raw`(?<![\w.])${name}\s*=(?![=>])`, 'g');
+    declaration.assignments = [...file.code.slice(offset, declaration.scope[1]).matchAll(pattern)]
+      .map((match) => offset + match.index)
+      .filter((index) => visibleDeclaration(file, name, index) === declaration)
+      .map((index) => {
+        const call = enclosingCall(file, index, 'blocTest|testWidgets|test|group');
+        const start = call?.start ?? -1;
+        return { index, start, end: file.pairs.get(start) ?? file.code.length, inTest: Boolean(call) && call.name !== 'group' };
+      });
+  }
+  return declaration.assignments;
+}
+
+// Finds the assignment whose value a variable has at the position. The innermost test or
+// group wins, then the closest assignment before the position.
+function reachingAssignment(file, name, declaration, position) {
+  return assignmentsOf(file, name, declaration)
+    .filter(({ index, start, end, inTest }) => start < position && end > position && (!inTest || index < position))
+    .sort((left, right) => right.start - left.start
+      || (right.index < position) - (left.index < position)
+      || right.index - left.index)[0];
+}
+
 function assignedValue(file, name, index) {
   const { code, pairs } = file;
   const match = code.slice(index).match(new RegExp(String.raw`^${name}\s*=(?![=>])\s*${EXPRESSION}\s*(\()?`));
@@ -216,13 +254,9 @@ function isBlocExpression(file, { path, typeArgument, called }, position, seen =
   if (declaration?.type) return /(?:Bloc|Cubit)$/.test(declaration.type);
   if (declaration && !seen.has(declaration.index)) {
     seen.add(declaration.index);
-    const initial = assignedValue(file, name, declaration.index);
-    const [start, end] = declaration.scope;
-    const values = initial ? [[initial, declaration.index]] : [...file.code.matchAll(new RegExp(String.raw`\b${name}\s*=(?![=>])`, 'g'))]
-      .filter(({ index }) => index > start && index < end)
-      .map(({ index }) => [assignedValue(file, name, index), index]);
-    const known = values.filter(([value]) => value);
-    if (known.length) return known.some(([value, index]) => isBlocExpression(file, value, index, seen));
+    const assignment = reachingAssignment(file, name, declaration, position);
+    const value = assignment && assignedValue(file, name, assignment.index);
+    if (value) return isBlocExpression(file, value, assignment.index, seen);
   }
   return /(?:bloc|cubit)$/i.test(name);
 }
@@ -265,40 +299,33 @@ function readsStream({ code, pairs }, position) {
   return false;
 }
 
-// Names the test function whose call contains the position, or null outside of tests.
-function enclosingTest({ code, enclosing }, position) {
-  for (let start = enclosing[position]; start >= 0; start = enclosing[start]) {
-    if (code[start] !== '(') continue;
-    const match = codeBefore(code, start).match(/\b(blocTest|testWidgets|test)\s*(?:<[^;(){}]*>)?$/);
-    if (match) return match[1];
-  }
-  return null;
-}
-
 // Reports whether the stream expression between start and end is asserted or read by hand,
-// directly or through a variable that it is assigned to.
+// directly or through a variable that holds the stream or an awaited state.
 function isReadManually(file, start, end, seen) {
   const { code } = file;
-  const testKind = enclosingTest(file, start);
+  const testKind = enclosingCall(file, start, 'blocTest|testWidgets|test')?.name;
   if (testKind === 'blocTest') return false;
   const before = codeBefore(code, start);
   if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)) return true;
   // A widget test may wait for a state without asserting it.
-  const mayWait = testKind === 'testWidgets' || (testKind === null && file.widgetOnly);
+  const mayWait = testKind === 'testWidgets' || (!testKind && file.widgetOnly);
   if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) || readsStream(file, end))) return true;
 
-  const alias = before.match(/\b(\w+)\s*=$/);
+  const alias = before.match(/\b(\w+)\s*=\s*(?:await\b\s*)?(?:\(\s*)*$/);
   if (!alias) return false;
   const [, name] = alias;
   const assignment = code.slice(0, start).trimEnd().length - alias[0].length;
   const declaration = visibleDeclaration(file, name, assignment);
-  if (!declaration || seen.has(declaration)) return false;
-  seen.add(declaration);
-  const scopeStart = Math.max(0, declaration.scope[0]);
-  return [...code.slice(scopeStart, declaration.scope[1]).matchAll(new RegExp(String.raw`(?<![\w.])${name}\b`, 'g'))]
-    .map(({ index }) => scopeStart + index)
-    .some((index) => index !== assignment
-      && visibleDeclaration(file, name, index) === declaration
+  if (!declaration || seen.has(assignment)) return false;
+  seen.add(assignment);
+  const reach = assignmentsOf(file, name, declaration).find(({ index }) => index === assignment);
+  if (!reach) return false;
+  const from = Math.max(0, declaration.scope[0], reach.start);
+  const to = Math.min(declaration.scope[1], reach.end);
+  return [...code.slice(from, to).matchAll(new RegExp(String.raw`(?<![\w.])${name}\b(?!\s*=(?![=>]))`, 'g'))]
+    .map(({ index }) => from + index)
+    .some((index) => visibleDeclaration(file, name, index) === declaration
+      && reachingAssignment(file, name, declaration, index) === reach
       && isReadManually(file, index, index + name.length, seen));
 }
 
@@ -307,7 +334,7 @@ function isReadManually(file, start, end, seen) {
 // Streams of other subjects, such as a fake repository, are not transitions, and
 // neither is stubbing a mock with when(() => bloc.stream).
 function assertsBlocStream(file) {
-  // Each variable needs one check, however often a stream is assigned to it.
+  // Each assignment needs one check.
   const seen = new Set();
   return [...file.code.matchAll(/\.stream\b/g)].some(({ 0: member, index }) => {
     const subject = expressionBefore(file, index);
