@@ -20,6 +20,8 @@ const HOOK_PHASES = {
 const HOOKS = Object.keys(HOOK_PHASES).join('|');
 const OWNERS = 'blocTest|testWidgets|test|group';
 const MAX_PATHS = 2000;
+// Limits the work for files in which helpers call each other many times.
+const MAX_STEPS = 20_000;
 // Members of Stream that subscribe to it. The remaining methods return another stream.
 const STREAM_READERS = new Set([
   'any', 'contains', 'drain', 'elementAt', 'every', 'first', 'firstWhere', 'fold', 'forEach', 'isEmpty', 'join', 'last',
@@ -158,7 +160,7 @@ function parseSource(source) {
   }
   const hasPlainTest = /(^|[^A-Za-z])test\s*\(/m.test(code);
   const widgetOnly = /\btestWidgets\s*\(/.test(code) && !hasPlainTest;
-  return { code, pairs, enclosing, hasPlainTest, widgetOnly, declarations: new Map(), statementEnds: new Map(), runs: new Map() };
+  return { code, pairs, enclosing, hasPlainTest, widgetOnly, declarations: new Map(), statementEnds: new Map(), runs: new Map(), steps: 0 };
 }
 
 // Returns the code that ends at the position, without trailing whitespace. The length is
@@ -268,12 +270,13 @@ function containersOf(file) {
     const functions = [...code.matchAll(/\b([a-z_]\w*)\s*(?:<[^;(){}]*>)?\s*\(/g)].flatMap((match) => {
       const [, name] = match;
       if (/^(?:if|for|while|switch|catch|main)$/.test(name)) return [];
-      const close = pairs.get(match.index + match[0].length - 1);
+      const parameters = match.index + match[0].length - 1;
+      const close = pairs.get(parameters);
       const body = close && code.slice(close + 1, close + 40).match(/^\s*(?:async\*?|sync\*)?\s*(\{|=>)/);
       if (!body) return [];
       const start = close + body[0].length;
       const end = body[1] === '{' ? pairs.get(start) ?? code.length : statementEnd(file, start + 1);
-      return [{ lazy: false, name, index: match.index, start, end, scope: declarationScope(file, match.index) }];
+      return [{ lazy: false, name, index: match.index, parameters, start, end, scope: declarationScope(file, match.index) }];
     });
     // Top-level variables and "late" variables with an initializer are lazy.
     const initializers = [...code.matchAll(/\b(\w+)\s*=(?![=>])/g)].flatMap(({ 1: name, index }) => {
@@ -647,8 +650,8 @@ function membersAfter({ code, pairs }, start, end) {
     const match = link.exec(code);
     if (match) {
       if (match[1]) section = cascades += 1;
-      members.push({ name: match[2], section });
       index = link.lastIndex;
+      members.push({ name: match[2], section, open: code[index] === '(' ? index : null });
       if (code[index] === '(') index = (pairs.get(index) ?? code.length) + 1;
       continue;
     }
@@ -668,15 +671,153 @@ function membersAfter({ code, pairs }, start, end) {
   return members;
 }
 
+// Splits the arguments or parameters between parentheses, as [start, end] positions.
+function splitArguments({ code, pairs }, open) {
+  const close = pairs.get(open) ?? code.length;
+  const ranges = [];
+  let start = open + 1;
+  for (let index = start; index <= close; index += 1) {
+    if (index < close && '([{'.includes(code[index])) index = pairs.get(index) ?? close;
+    else if (index === close || code[index] === ',') {
+      if (code.slice(start, index).trim()) ranges.push([start, index]);
+      start = index + 1;
+    }
+  }
+  return ranges;
+}
+
+// Lists the parameters of a function as { name, isNamed }.
+function parametersOf(file, open) {
+  return splitArguments(file, open).flatMap(([start, end]) => {
+    const group = start + file.code.slice(start, end).search(/\S/);
+    if ('[{'.includes(file.code[group])) {
+      const isNamed = file.code[group] === '{';
+      return parametersOf(file, group).map((parameter) => ({ ...parameter, isNamed }));
+    }
+    const name = file.code.slice(start, end).replace(/=[\s\S]*$/, '').match(/(\w+)\s*$/)?.[1];
+    return name ? [{ name, isNamed: false }] : [];
+  });
+}
+
+// Finds the named function in this file that a name at the position refers to.
+function functionAt(file, name, position) {
+  return containersOf(file).find((container) => {
+    if (container.lazy || container.name !== name) return false;
+    container.uses ??= usesOf(file, container);
+    return container.uses.includes(position);
+  });
+}
+
+// Lists the places in a function body that read a parameter.
+function parameterReads(file, name, start, end, caller) {
+  return [...file.code.slice(start, end).matchAll(new RegExp(String.raw`(?<![\w.])${name}\b(?!\s*:)`, 'g'))]
+    .map((match) => start + match.index)
+    .filter((index) => (visibleDeclaration(file, name, index)?.scope[0] ?? -1) < start)
+    .map((index) => ({ index, end: index + name.length, path: [...caller, index] }));
+}
+
+// Lists the reads of the states that a stream method passes to its callbacks. A callback is
+// written in place, or it is the name of a function in this file.
+function callbackReads(file, open, path) {
+  const { code, pairs } = file;
+  const caller = path.slice(0, -1);
+  return splitArguments(file, open).flatMap(([from, to]) => {
+    const start = from + code.slice(from, to).search(/\S/);
+    if (code[start] === '(') {
+      const close = pairs.get(start) ?? to;
+      const body = code.slice(close + 1, to).match(/^\s*(?:async\*?|sync\*)?\s*(?:\{|=>)/);
+      if (!body) return [];
+      return parametersOf(file, start)
+        .flatMap(({ name }) => parameterReads(file, name, close + body[0].length, to, caller));
+    }
+    const [, name, method] = code.slice(start, to).match(/^(\w+)(\.add)?\s*$/) ?? [];
+    if (method) return collectedReads(file, name, start, path);
+    const callback = name && functionAt(file, name, start);
+    if (!callback || caller.includes(start)) return [];
+    return parametersOf(file, callback.parameters)
+      .flatMap((parameter) => parameterReads(file, parameter.name, callback.start, callback.end, [...caller, start]));
+  });
+}
+
+// Lists the reads of a list that collects states, within the test that fills it.
+function collectedReads(file, name, position, path) {
+  const declaration = visibleDeclaration(file, name, position);
+  if (!declaration) return [];
+  const test = callAround(file, path, 'blocTest|testWidgets|test');
+  const [from, to] = [Math.max(0, declaration.scope[0]), declaration.scope[1]];
+  return [...file.code.slice(from, to).matchAll(new RegExp(String.raw`(?<![\w.])${name}\b(?!\s*(?:=(?![=>])|\.(?:add|clear)\b))`, 'g'))]
+    .map(({ index }) => from + index)
+    .filter((index) => index !== declaration.index && visibleDeclaration(file, name, index) === declaration)
+    .flatMap((index) => pathsTo(file, index)
+      .filter((read) => isInside(test, path, read))
+      .map((read) => ({ index, end: index + name.length, path: read })));
+}
+
+// Lists where the value of an expression goes when it is passed to a function in this file,
+// returned from one, or added to a list.
+function passedReads(file, start, before, path) {
+  const { code, pairs, enclosing } = file;
+  const caller = path.slice(0, -1);
+  const collector = before.match(/(?<![\w.])(\w+)\.add\s*\($/);
+  if (collector) return collectedReads(file, collector[1], enclosing[start] - 1 - '.add'.length, path);
+
+  if (/(?:=>|\breturn)(?:\s*await)?$/.test(before)) {
+    const container = containerAt(file, start);
+    const position = caller.at(-1);
+    if (!container || container.lazy || position === undefined) return [];
+    const isResult = /=>(?:\s*await)?$/.test(before)
+      ? code.slice(container.start, start).replace(/\bawait\b/, '').trim().replace(/^=?>/, '') === ''
+      : !isInClosure(file, container.start, start);
+    const call = code.slice(position).match(/^\w+\s*(?:<[^;(){}]*>)?\s*\(/);
+    if (!isResult || !call) return [];
+    const end = pairs.get(position + call[0].length - 1);
+    return end === undefined ? [] : [{ index: position, end: end + 1, path: caller }];
+  }
+
+  const open = enclosing[start];
+  const callee = code[open] === '(' && codeBefore(code, open).match(/(?<![\w.])(\w+)\s*(?:<[^;(){}]*>)?$/);
+  if (!callee) return [];
+  const position = code.slice(0, open).trimEnd().length - callee[0].length;
+  const helper = functionAt(file, callee[1], position);
+  if (!helper || caller.includes(position)) return [];
+  const ranges = splitArguments(file, open);
+  const argument = ranges.findIndex(([from, to]) => from <= start && to > start);
+  if (argument < 0) return [];
+  const label = code.slice(ranges[argument][0], start).match(/^\s*(?:(\w+)\s*:)?\s*(?:await\b)?\s*$/);
+  if (!label) return [];
+  const parameters = parametersOf(file, helper.parameters);
+  const parameter = label[1]
+    ? parameters.find(({ name }) => name === label[1])
+    : parameters.filter(({ isNamed }) => !isNamed)[argument];
+  return parameter ? parameterReads(file, parameter.name, helper.start, helper.end, [...caller, position]) : [];
+}
+
+// Reports whether the position is inside a function that is written inside the body that
+// starts at the given position.
+function isInClosure({ code, enclosing }, bodyStart, position) {
+  for (let open = enclosing[position]; open > bodyStart; open = enclosing[open]) {
+    if (code[open] === '{' && /\)\s*(?:async\*?|sync\*)?$/.test(codeBefore(code, open))
+      && !/\b(?:if|for|while|switch|catch)\s*\([^{}]*\)$/.test(codeBefore(code, open))) return true;
+  }
+  return false;
+}
+
 // Reports whether the stream expression between start and end is asserted or read by hand,
 // directly or through a variable that holds the stream or an awaited state. The path is the
 // call path on which the expression runs. isStream is false once a variable holds a state.
 function isReadManually(file, start, end, path, seen, isStream = true) {
   const { code } = file;
+  file.steps += 1;
+  if (file.steps > MAX_STEPS) return false;
   // In each section, the first member that does not return another stream decides the result.
   const results = new Map();
-  for (const { name, section } of isStream ? membersAfter(file, start, end) : []) {
-    if (!results.has(section) && (STREAM_READERS.has(name) || STREAM_PROPERTIES.has(name))) results.set(section, name);
+  const callbacks = [];
+  for (const { name, section, open } of membersAfter(file, start, end)) {
+    const isDecided = !isStream || results.has(section);
+    // The callback of handleError gets an error. Futures and subscriptions pass states on.
+    const passesState = isDecided ? /^(?:then|onData)$/.test(name) : name !== 'handleError';
+    if (open !== null && passesState) callbacks.push(open);
+    if (!isDecided && (STREAM_READERS.has(name) || STREAM_PROPERTIES.has(name))) results.set(section, name);
   }
   const isRead = [...results.values()].some((name) => STREAM_READERS.has(name));
   // Properties of the stream itself say nothing about the states that it emits.
@@ -688,7 +829,20 @@ function isReadManually(file, start, end, path, seen, isStream = true) {
   // Code in blocTest may read the stream, and a widget test may wait for a state without asserting it.
   const mayWait = testKind === 'blocTest' || testKind === 'testWidgets' || (!testKind && file.widgetOnly);
   if (!mayWait && (/\bawait\b\s*(?:\(\s*)*$/.test(before) && !isProperty || isRead)) return true;
+  const isFollowed = (reads, holdsStream) => reads.some((read) =>
+    isReadManually(file, read.index, read.end, read.path, seen, holdsStream));
+  if (callbacks.some((open) => isFollowed(callbackReads(file, open, path), false))) return true;
   if (isProperty) return false;
+
+  const loop = isStream && before.match(/\bawait\s+for\s*\(\s*(?:[\w<>?,\s]+\s)?(\w+)\s+in$/);
+  if (loop) {
+    const close = file.pairs.get(file.enclosing[start]) ?? code.length;
+    const body = code.slice(close + 1).match(/^\s*\{/);
+    const bodyEnd = body ? file.pairs.get(close + body[0].length) ?? code.length : statementEnd(file, close + 1);
+    return !mayWait || isFollowed(parameterReads(file, loop[1], close + 1, bodyEnd, path.slice(0, -1)), false);
+  }
+  const holdsStream = isStream && !results.has(0);
+  if (isFollowed(passedReads(file, start, before, path), holdsStream)) return true;
 
   const alias = before.match(/\b(\w+)\s*=\s*(?:await\b\s*)?(?:\(\s*)*$/);
   if (!alias) return false;
@@ -705,7 +859,7 @@ function isReadManually(file, start, end, path, seen, isStream = true) {
   if (!write || seen.has(write)) return false;
   seen.add(write);
   return (readsOf(file, name, declaration).get(write) ?? [])
-    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen, isStream && !results.has(0)));
+    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen, holdsStream));
 }
 
 // Finds a manual assertion on a Bloc/Cubit stream outside blocTest, such as
