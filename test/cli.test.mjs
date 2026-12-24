@@ -185,6 +185,10 @@ test('content comparison covers the whole skill directory', () => {
       symlinkSync(join(bundled, 'references', 'api.md'), linked);
       assert.deepEqual(differingFiles(installed, bundled), ['references/api.md', 'scripts/extra.mjs']);
     }
+    const stylesheet = join(installed, 'assets', 'review-report.css');
+    rmSync(stylesheet);
+    mkdirSync(stylesheet);
+    assert.ok(differingFiles(installed, bundled).includes('assets/review-report.css'));
     for (const file of skillFiles(bundled)) {
       const copy = copyCanonical(home, join(home, 'missing', file.replaceAll('/', '-')));
       rmSync(join(copy, file));
