@@ -128,10 +128,10 @@ violations or an error. Exit code 2, with the message "nothing was validated" an
 found. When the task created or modified tests, run the validator again with
 `--base` or `--file`.
 
-The validator reads the syntax of one test file. It follows local variables,
-`setUp` callbacks, and helpers that a test uses directly. It does not follow code in
-other files or helpers that call other helpers. The rules also apply where the
-validator cannot follow the code, so check those tests yourself.
+The validator reads the syntax of one test file. It follows variables, `setUp`
+callbacks, and named helper functions in that file. It does not follow code in
+other files, functions stored in variables, or conditions. The rules also apply
+where the validator cannot follow the code, so check those tests yourself.
 
 A genuinely app-wide root test that imports code from a `lib/` subdirectory
 requires an auditable exception with a concrete reason. Importing a file directly

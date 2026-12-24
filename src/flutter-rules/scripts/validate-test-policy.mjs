@@ -9,7 +9,7 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const ROOT_EXCEPTION = 'allow-root-test';
 const MANUAL_BLOC_EXCEPTION = 'allow-manual-bloc-test';
 const NOTHING_VALIDATED_EXIT_CODE = 2;
-const PHASE = { tearDown: -1, declaration: 0, setUpAll: 1, setUp: 2, test: 3 };
+const PHASE = { tearDown: -1, initial: 0, unknown: 1, declaration: 2, setUpAll: 3, setUp: 4, test: 5 };
 const HOOK_PHASES = {
   setUp: PHASE.setUp,
   setUpAll: PHASE.setUpAll,
@@ -19,6 +19,7 @@ const HOOK_PHASES = {
 };
 const HOOKS = Object.keys(HOOK_PHASES).join('|');
 const OWNERS = 'blocTest|testWidgets|test|group';
+const MAX_PATHS = 2000;
 
 function normalizePath(path) {
   return path.split(sep).join('/');
@@ -151,7 +152,7 @@ function parseSource(source) {
   }
   const hasPlainTest = /(^|[^A-Za-z])test\s*\(/m.test(code);
   const widgetOnly = /\btestWidgets\s*\(/.test(code) && !hasPlainTest;
-  return { code, pairs, enclosing, hasPlainTest, widgetOnly, declarations: new Map() };
+  return { code, pairs, enclosing, hasPlainTest, widgetOnly, declarations: new Map(), statementEnds: new Map(), runs: new Map() };
 }
 
 // Returns the code that ends at the position, without trailing whitespace. The length is
@@ -201,10 +202,10 @@ function visibleDeclaration(file, name, position) {
       || right.index - left.index)[0];
 }
 
-// Finds the closest enclosing call of one of the named functions.
-function enclosingCall({ code, enclosing }, position, names) {
+// Finds the closest enclosing call of one of the named functions that starts after the limit.
+function enclosingCall({ code, enclosing }, position, names, limit = -1) {
   const pattern = new RegExp(String.raw`\b(${names})\s*(?:<[^;(){}]*>)?$`);
-  for (let start = enclosing[position]; start >= 0; start = enclosing[start]) {
+  for (let start = enclosing[position]; start > limit; start = enclosing[start]) {
     const match = code[start] === '(' ? codeBefore(code, start).match(pattern) : null;
     if (match) return { name: match[1], start };
   }
@@ -212,41 +213,15 @@ function enclosingCall({ code, enclosing }, position, names) {
 }
 
 // Returns where the statement or argument that contains the position ends.
-function statementEnd({ code, pairs }, position) {
-  let index = position;
-  while (index < code.length && !/[;,)\]}]/.test(code[index])) {
-    index = '([{'.includes(code[index]) ? (pairs.get(index) ?? code.length) + 1 : index + 1;
+function statementEnd({ code, pairs, statementEnds }, position) {
+  if (!statementEnds.has(position)) {
+    let index = position;
+    while (index < code.length && !/[;,)\]}]/.test(code[index])) {
+      index = '([{'.includes(code[index]) ? (pairs.get(index) ?? code.length) + 1 : index + 1;
+    }
+    statementEnds.set(position, index);
   }
-  return index;
-}
-
-// Lists the assignments to a declared variable with the time at which each one runs. An
-// assignment in a setUp callback serves the group around it, or the whole file. One in a
-// local helper is listed for every use of the helper, with that use as its run position.
-function assignmentsOf(file, name, declaration) {
-  if (!declaration.assignments) {
-    const offset = Math.max(0, declaration.scope[0]);
-    const pattern = new RegExp(String.raw`(?<![\w.])${name}\s*=(?![=>])`, 'g');
-    declaration.assignments = [...file.code.slice(offset, declaration.scope[1]).matchAll(pattern)]
-      .map((match) => offset + match.index)
-      .filter((index) => visibleDeclaration(file, name, index) === declaration)
-      .flatMap((index) => contextsOf(file, index).map((runsAt) => {
-        const hook = enclosingCall(file, runsAt, HOOKS);
-        const owner = enclosingCall(file, hook?.start ?? runsAt, OWNERS);
-        const inTest = Boolean(owner) && owner.name !== 'group';
-        const start = owner?.start ?? -1;
-        return {
-          index,
-          runsAt,
-          effect: statementEnd(file, runsAt),
-          hook,
-          phase: hook ? HOOK_PHASES[hook.name] : inTest ? PHASE.test : PHASE.declaration,
-          start,
-          end: file.pairs.get(start) ?? file.code.length,
-        };
-      }));
-  }
-  return declaration.assignments;
+  return statementEnds.get(position);
 }
 
 // Reports whether the code at the position runs later than the group or file body around
@@ -279,45 +254,12 @@ function isDeferred({ code, pairs, enclosing }, position) {
   }
 }
 
-// Finds the assignment whose value a variable has at the position. Assignments run in
-// phases: group bodies, setUpAll, setUp, then the test. Within a phase, inner groups run
-// after outer ones, and callbacks run in the order in which they are registered.
-function reachingAssignment(file, name, declaration, position) {
-  const readHook = enclosingCall(file, position, HOOKS);
-  const readOwner = enclosingCall(file, readHook?.start ?? position, OWNERS);
-  const inTest = readOwner && readOwner.name !== 'group';
-  // A function that no test or hook uses directly may run at any time, so assume a test.
-  const readPhase = readHook && HOOK_PHASES[readHook.name] !== PHASE.tearDown ? HOOK_PHASES[readHook.name]
-    : readHook || inTest || isDeferred(file, position) ? PHASE.test : PHASE.declaration;
-  const rank = ({ runsAt, effect, hook, phase, start, end }) => {
-    if (start >= position || end <= position) return null;
-    if (runsAt <= position && position <= effect) return null;
-    const runsBefore = effect < position;
-    if (hook && hook.start === readHook?.start) return runsBefore ? PHASE.test : null;
-    if (phase === PHASE.tearDown || phase > readPhase) return null;
-    // Outer groups finish a phase first. In the same test or group, source order decides.
-    const sameOwner = start === (readOwner?.start ?? -1);
-    if (phase === readPhase && (phase === PHASE.test || sameOwner || phase === PHASE.declaration) && !runsBefore) {
-      return phase === PHASE.test && !inTest ? phase : null;
-    }
-    return phase;
-  };
-  return assignmentsOf(file, name, declaration)
-    .map((assignment) => ({ assignment, phase: rank(assignment) }))
-    .filter(({ phase }) => phase !== null)
-    .sort((left, right) => right.phase - left.phase
-      || right.assignment.start - left.assignment.start
-      || (left.phase === PHASE.declaration
-        ? (right.assignment.effect < position) - (left.assignment.effect < position) : 0)
-      || right.assignment.runsAt - left.assignment.runsAt
-      || right.assignment.index - left.assignment.index)[0]?.assignment;
-}
-
-// Lists the named functions in the file, such as local helpers, with their bodies.
-function functionsOf(file) {
-  if (!file.functions) {
-    const { code, pairs } = file;
-    file.functions = [...code.matchAll(/\b([a-z_]\w*)\s*(?:<[^;(){}]*>)?\s*\(/g)].flatMap((match) => {
+// Lists the code that does not run where it is written: named functions, which run where
+// they are used, and lazy variable initializers, which run when the variable is first read.
+function containersOf(file) {
+  if (!file.containers) {
+    const { code, pairs, enclosing } = file;
+    const functions = [...code.matchAll(/\b([a-z_]\w*)\s*(?:<[^;(){}]*>)?\s*\(/g)].flatMap((match) => {
       const [, name] = match;
       if (/^(?:if|for|while|switch|catch|main)$/.test(name)) return [];
       const close = pairs.get(match.index + match[0].length - 1);
@@ -325,21 +267,155 @@ function functionsOf(file) {
       if (!body) return [];
       const start = close + body[0].length;
       const end = body[1] === '{' ? pairs.get(start) ?? code.length : statementEnd(file, start + 1);
-      return [{ name, index: match.index, start, end }];
+      return [{ lazy: false, name, index: match.index, start, end, scope: declarationScope(file, match.index) }];
     });
+    // Top-level variables and "late" variables with an initializer are lazy.
+    const initializers = [...code.matchAll(/\b(\w+)\s*=(?![=>])/g)].flatMap(({ 1: name, index }) => {
+      const isLate = /\blate\s+(?:final\s+)?(?:[\w<>?]+\s*(?:,\s*)?)*$/.test(`${codeBefore(code, index)} `);
+      if (enclosing[index] !== -1 && !isLate) return [];
+      const declaration = visibleDeclaration(file, name, index);
+      if (declaration?.index !== index) return [];
+      return [{ lazy: true, name, index, start: index, end: statementEnd(file, index), declaration }];
+    });
+    file.containers = [...functions, ...initializers];
   }
-  return file.functions;
+  return file.containers;
 }
 
-// Returns the positions from which the code at the position runs. Code in a local helper
-// runs where the helper is used, so it is judged by the test and setUp of each use.
-function contextsOf(file, position) {
-  const helper = functionsOf(file).filter(({ start, end }) => start < position && end > position).at(-1);
-  if (!helper) return [position];
-  helper.uses ??= [...file.code.matchAll(new RegExp(String.raw`(?<![\w.])${helper.name}\b`, 'g'))]
+function containerAt(file, position) {
+  return containersOf(file)
+    .filter(({ start, end }) => start < position && end > position)
+    .reduce((inner, container) => (inner && inner.start > container.start ? inner : container), null);
+}
+
+// Lists the places that use a container, following the scope in which its name is visible.
+function usesOf(file, container) {
+  const { name, index: own, start, end } = container;
+  const sameName = containersOf(file).filter((other) => !other.lazy && other.name === name);
+  return [...file.code.matchAll(new RegExp(String.raw`(?<![\w.])${name}\b(?!\s*=(?![=>]))`, 'g'))]
     .map(({ index }) => index)
-    .filter((index) => index !== helper.index && (index < helper.start || index > helper.end));
-  return helper.uses.length ? helper.uses : [position];
+    .filter((index) => index !== own && (index < start || index > end))
+    .filter((index) => {
+      const variable = visibleDeclaration(file, name, index);
+      if (container.lazy) return variable === container.declaration;
+      const visible = sameName
+        .filter(({ index: other, scope }) => other !== index && scope[0] < index && scope[1] > index)
+        .reduce((inner, other) => (inner && inner.scope[0] > other.scope[0] ? inner : other), null);
+      const isShadowed = variable && variable.index !== own && variable.scope[0] > container.scope[0];
+      return visible === container && !isShadowed;
+    });
+}
+
+// Returns the call paths on which the code at the position runs. A path lists positions from
+// the outermost caller to the code itself, such as [test callback, helper body].
+function pathsTo(file, position) {
+  const container = containerAt(file, position);
+  if (!container) return [[position]];
+  if (!container.paths) {
+    if (container.visiting) return [];
+    container.visiting = true;
+    const paths = usesOf(file, container).flatMap((index) => pathsTo(file, index)).slice(0, MAX_PATHS);
+    container.visiting = false;
+    container.paths = container.lazy
+      ? paths.sort((left, right) => runOf(file, left).phase - runOf(file, right).phase || comparePaths(left, right)).slice(0, 1)
+      : paths;
+  }
+  return container.paths.length ? container.paths.map((path) => [...path, position]) : [[position]];
+}
+
+function comparePaths(left, right) {
+  const level = left.findIndex((position, index) => position !== right[index]);
+  return level < 0 ? left.length - right.length : left[level] - (right[level] ?? -1);
+}
+
+// Reports whether the statement on one path finishes before the other path is reached.
+function finishesBefore(file, path, other) {
+  const level = path.findIndex((position, index) => position !== other[index]);
+  return level >= 0 && level < other.length && statementEnd(file, path[level]) < other[level];
+}
+
+// Finds the innermost call of one of the named functions around the code on a path.
+function callAround(file, path, names) {
+  for (let level = path.length - 1; level >= 0; level -= 1) {
+    const limit = level > 0 ? containerAt(file, path[level])?.start ?? -1 : -1;
+    const call = enclosingCall(file, path[level], names, limit);
+    if (call) return { ...call, level, end: file.pairs.get(call.start) ?? file.code.length };
+  }
+  return null;
+}
+
+// Describes when the code on a path runs: in which hook, in which test or group, and in
+// which phase of the test run.
+function runOf(file, path) {
+  const key = path.join();
+  if (!file.runs.has(key)) {
+    const hook = callAround(file, path, HOOKS);
+    const owner = callAround(file, hook ? [...path.slice(0, hook.level), hook.start] : path, OWNERS);
+    const inTest = Boolean(owner) && owner.name !== 'group';
+    let phase = PHASE.declaration;
+    if (hook) phase = HOOK_PHASES[hook.name];
+    else if (inTest) phase = PHASE.test;
+    // A function that no test or hook visibly uses may run at any time.
+    else if (isDeferred(file, path[0])) phase = PHASE.unknown;
+    const unused = phase === PHASE.unknown ? containerAt(file, path[0]) : null;
+    file.runs.set(key, { path, hook, owner, unused, phase });
+  }
+  return file.runs.get(key);
+}
+
+function isInside(call, callPath, path) {
+  return !call || (callPath.slice(0, call.level).every((position, level) => position === path[level])
+    && path[call.level] > call.start && path[call.level] < call.end);
+}
+
+// Lists the assignments to a declared variable, once for every path on which they run.
+function assignmentsOf(file, name, declaration) {
+  if (!declaration.assignments) {
+    const offset = Math.max(0, declaration.scope[0]);
+    const pattern = new RegExp(String.raw`(?<![\w.])${name}\s*=(?![=>])`, 'g');
+    declaration.assignments = [...file.code.slice(offset, declaration.scope[1]).matchAll(pattern)]
+      .map((match) => offset + match.index)
+      .filter((index) => visibleDeclaration(file, name, index) === declaration)
+      .flatMap((index) => {
+        const lazy = containersOf(file).find((container) => container.lazy && container.index === index);
+        if (lazy) return [{ index, path: pathsTo(file, index + 1)[0], phase: PHASE.initial }];
+        return pathsTo(file, index).map((path) => ({ index, ...runOf(file, path) }));
+      });
+  }
+  return declaration.assignments;
+}
+
+// Finds the assignment whose value a variable has when the code on the path reads it.
+// Phases run in order: group bodies, setUpAll, setUp, then the test. Within a phase, inner
+// groups run after outer ones, and callbacks run in the order of registration.
+function reachingAssignment(file, name, declaration, path) {
+  const read = runOf(file, path);
+  const readPhase = [PHASE.tearDown, PHASE.unknown].includes(read.phase) ? PHASE.test : read.phase;
+  const phaseOf = (write) => {
+    if (write.phase === PHASE.initial) return PHASE.initial;
+    const runsBefore = finishesBefore(file, write.path, path);
+    const sameHook = write.hook && write.hook.start === read.hook?.start && isInside(write.hook, write.path, path);
+    if (sameHook || (write.unused && write.unused === read.unused)) return runsBefore ? PHASE.test : null;
+    if (write.phase === PHASE.tearDown || write.phase > readPhase) return null;
+    if (write.phase === PHASE.unknown) return PHASE.unknown;
+    // Group bodies run before every test, so only their setUp and test callbacks are limited
+    // to the group.
+    if (write.phase === PHASE.declaration) return runsBefore || readPhase > PHASE.declaration ? write.phase : null;
+    if (!isInside(write.owner, write.path, path)) return null;
+    const sameOwner = write.owner?.start === read.owner?.start && write.owner?.level === read.owner?.level;
+    return write.phase === readPhase && sameOwner && !runsBefore ? null : write.phase;
+  };
+  const depth = ({ phase, owner }) => (phase > PHASE.declaration && owner ? [owner.level, owner.start] : [-1, -1]);
+  let latest = null;
+  for (const write of assignmentsOf(file, name, declaration)) {
+    const phase = phaseOf(write);
+    if (phase === null) continue;
+    const [level, start] = depth(write);
+    const order = latest && (phase - latest.phase || level - latest.level || start - latest.start
+      || comparePaths(write.path, latest.write.path));
+    if (!latest || order > 0) latest = { write, phase, level, start };
+  }
+  return latest?.write;
 }
 
 // Maps each assignment to the places that read its value.
@@ -351,15 +427,10 @@ function readsOf(file, name, declaration) {
     for (const match of file.code.slice(offset, declaration.scope[1]).matchAll(pattern)) {
       const index = offset + match.index;
       if (visibleDeclaration(file, name, index) !== declaration) continue;
-      const helper = functionsOf(file).filter(({ start, end }) => start < index && end > index).at(-1);
-      for (const context of contextsOf(file, index)) {
-        // An assignment inside the helper itself comes last.
-        const local = helper && assignmentsOf(file, name, declaration)
-          .filter((assignment) => assignment.runsAt === context
-            && assignment.index > helper.start && statementEnd(file, assignment.index) < index).at(-1);
-        const assignment = local ?? reachingAssignment(file, name, declaration, context);
+      for (const path of pathsTo(file, index)) {
+        const assignment = reachingAssignment(file, name, declaration, path);
         if (!declaration.reads.has(assignment)) declaration.reads.set(assignment, []);
-        declaration.reads.get(assignment).push({ index, context });
+        declaration.reads.get(assignment).push({ index, path });
       }
     }
   }
@@ -379,8 +450,8 @@ function assignedValue(file, name, index) {
 
 // Decides from the type visible at the position whether an expression is a Bloc or Cubit.
 // The name decides only when the file shows no type, such as for an imported helper.
-function isBlocExpression(file, { path, typeArgument, called }, position, seen = new Set()) {
-  const segments = path.split('.').filter(Boolean);
+function isBlocExpression(file, { path: source, typeArgument, called }, position, path, seen = new Set()) {
+  const segments = source.split('.').filter(Boolean);
   if (called) {
     const type = segments.find((segment) => /^_?[A-Z]/.test(segment)) ?? typeArgument?.trim();
     if (type) return /(?:Bloc|Cubit)$/.test(type);
@@ -389,11 +460,11 @@ function isBlocExpression(file, { path, typeArgument, called }, position, seen =
   const isLocal = segments.length === 1 || (segments.length === 2 && segments[0] === 'this');
   const declaration = isLocal ? visibleDeclaration(file, name, position) : null;
   if (declaration?.type) return /(?:Bloc|Cubit)$/.test(declaration.type);
-  if (declaration && !seen.has(declaration.index)) {
-    seen.add(declaration.index);
-    const assignment = reachingAssignment(file, name, declaration, position);
-    const value = assignment && assignedValue(file, name, assignment.index);
-    if (value) return isBlocExpression(file, value, assignment.index, seen);
+  const assignment = declaration && reachingAssignment(file, name, declaration, path);
+  if (assignment && !seen.has(assignment)) {
+    seen.add(assignment);
+    const value = assignedValue(file, name, assignment.index);
+    if (value) return isBlocExpression(file, value, assignment.index, assignment.path, seen);
   }
   return /(?:bloc|cubit)$/i.test(name);
 }
@@ -437,11 +508,11 @@ function readsStream({ code, pairs }, position) {
 }
 
 // Reports whether the stream expression between start and end is asserted or read by hand,
-// directly or through a variable that holds the stream or an awaited state. The context is
-// the position from which the expression runs.
-function isReadManually(file, start, end, context, seen) {
+// directly or through a variable that holds the stream or an awaited state. The path is the
+// call path on which the expression runs.
+function isReadManually(file, start, end, path, seen) {
   const { code } = file;
-  const testKind = enclosingCall(file, context, 'blocTest|testWidgets|test')?.name;
+  const testKind = callAround(file, path, 'blocTest|testWidgets|test')?.name;
   if (testKind === 'blocTest') return false;
   const before = codeBefore(code, start);
   if (/\bexpect(?:Later)?\s*(?:\(\s*)+(?:await\b\s*)?(?:\(\s*)*$/.test(before)) return true;
@@ -454,14 +525,15 @@ function isReadManually(file, start, end, context, seen) {
   const [, name] = alias;
   const assignment = code.slice(0, start).trimEnd().length - alias[0].length;
   const declaration = visibleDeclaration(file, name, assignment);
-  if (!declaration || seen.has(assignment)) return false;
-  seen.add(assignment);
+  if (!declaration) return false;
   // A write to a property, such as fixture.states, has no tracked assignment.
-  const reads = readsOf(file, name, declaration);
-  return assignmentsOf(file, name, declaration)
-    .filter(({ index }) => index === assignment)
-    .flatMap((reach) => reads.get(reach) ?? [])
-    .some((use) => isReadManually(file, use.index, use.index + name.length, use.context, seen));
+  const caller = path.slice(0, -1).join();
+  const write = assignmentsOf(file, name, declaration).find((candidate) => candidate.index === assignment
+    && (candidate.phase === PHASE.initial || candidate.path.slice(0, -1).join() === caller));
+  if (!write || seen.has(write)) return false;
+  seen.add(write);
+  return (readsOf(file, name, declaration).get(write) ?? [])
+    .some((read) => isReadManually(file, read.index, read.index + name.length, read.path, seen));
 }
 
 // Finds a manual assertion on a Bloc/Cubit stream outside blocTest, such as
@@ -473,17 +545,16 @@ function assertsBlocStream(file) {
   const seen = new Set();
   return [...file.code.matchAll(/\.stream\b/g)].some(({ 0: member, index }) => {
     const subject = expressionBefore(file, index);
-    return subject
-      && isBlocExpression(file, subject, index)
-      && contextsOf(file, index).some((context) =>
-        isReadManually(file, subject.start, index + member.length, context, seen));
+    return subject && pathsTo(file, index).some((path) => isBlocExpression(file, subject, index, path)
+      && isReadManually(file, subject.start, index + member.length, path, seen));
   });
 }
 
 // Outside a file named for a Bloc, a plain test counts when it asserts a Bloc's state.
 function assertsBlocState(file) {
   return [...file.code.matchAll(/\bexpect\s*\(\s*([\w.]+)[!?]?\.state\b/g)]
-    .some(({ 1: path, index }) => isBlocExpression(file, { path, called: false }, index));
+    .some(({ 0: call, 1: source, index }) => pathsTo(file, index + call.length)
+      .some((path) => isBlocExpression(file, { path: source, called: false }, index, path)));
 }
 
 function isTransitionTest(testPath, file) {

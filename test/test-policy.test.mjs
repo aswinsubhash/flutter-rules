@@ -403,6 +403,44 @@ test('a shared fixture has the value that reaches each test', () => {
     assert.deepEqual(codes(`${fixture}${init}test('a', () { init(); ${repository} expectLater(states, emits(1)); });`), []);
     assert.deepEqual(codes(`void check() { final states = cubit.stream; expectLater(states, emits(1)); }\ntest('a', check);`), flagged);
 
+    // A subject that a helper creates itself has the type of its initializer.
+    const checkSubject = (body) => codes(`void check() { ${body} }\ntest('emits', check);`);
+    assert.deepEqual(checkSubject('final sut = LoginCubit(); expectLater(sut.stream, emits(1));'), flagged);
+    assert.deepEqual(checkSubject('final cubit = FakeRepository(); expectLater(cubit.stream, emits(1));'), []);
+
+    // Helpers with the same name in sibling groups are separate.
+    const resetGroup = (body, tests) => `group('g', () { void reset() { ${body} } setUp(reset); ${tests} });\n`;
+    assert.deepEqual(codes(fixture + resetGroup(repository, asserts) + resetGroup(cubit, waits)), []);
+    assert.deepEqual(codes(fixture + resetGroup(repository, waits) + resetGroup(cubit, asserts)), flagged);
+
+    // Lazy initializers run on first use, eager ones where they are written.
+    const lazy = (declarations, tests) => {
+      write(root, blocTestPath, `${blocImport}import 'package:bloc_test/bloc_test.dart';\n${declarations}\nvoid main() {\n  blocTest<LoginBloc, LoginState>('loads', build: () => LoginBloc());\n${tests}\n}\n`);
+      return validate(root, [blocTestPath]).errors.map(({ code }) => code);
+    };
+    const derived = 'final captured = states.skip(1);';
+    assert.deepEqual(lazy(`var states = repository.stream; ${derived}`, setUp(cubit) + assertsCaptured), flagged);
+    assert.deepEqual(lazy(`var states = cubit.stream; ${derived}`, setUp(repository) + assertsCaptured), []);
+    assert.deepEqual(lazy(`var states = cubit.stream; ${derived}`, assertsCaptured), flagged);
+    assert.deepEqual(codes(`var states = repository.stream;\nlate final captured = states.skip(1);\n${setUp(cubit)}${assertsCaptured}`), flagged);
+
+    // Group bodies run before every test, so their writes reach tests outside the group.
+    const useCubit = `var states = repository.stream;\nvoid useCubit() { ${cubit} }\n`;
+    assert.deepEqual(codes(`${useCubit}group('g', () { useCubit(); });\n${asserts}`), flagged);
+    assert.deepEqual(codes(`var states = repository.stream;\ngroup('g', () { ${cubit} });\n${asserts}`), flagged);
+    assert.deepEqual(codes(`${useCubit}group('g', () { useCubit(); });\n${repository}\n${asserts}`), []);
+    assert.deepEqual(codes(`${useCubit}group('g', () { setUp(useCubit); ${waits} });\n${asserts}`), []);
+
+    // Helpers may call other helpers, and may register tests and hooks.
+    const chain = `${fixture}void prepare() { ${cubit} }\nvoid start() { prepare(); }\nvoid check() { expectLater(states, emits(1)); }\n`;
+    assert.deepEqual(codes(`${chain}setUp(start);\ntest('a', () { check(); });`), flagged);
+    assert.deepEqual(codes(`${chain}test('a', () { start(); check(); });`), flagged);
+    assert.deepEqual(codes(`${chain}test('a', () { start(); ${repository} check(); });`), []);
+    const shared = `${fixture}void shared() { setUp(() { ${cubit} }); ${waits} }\n`;
+    assert.deepEqual(codes(`${shared}group('a', shared);\n${group(repository, asserts)}test('b', () {});`), []);
+    assert.deepEqual(codes(`${shared}group('a', () { shared(); ${asserts} });`), flagged);
+    assert.deepEqual(codes(`void loop() { loop(); expectLater(cubit.stream, emits(1)); }\ntest('a', loop);`), flagged);
+
     // A write to a property is not a write to a variable with the same name.
     assert.deepEqual(codes("void check(Stream<int> states) { fixture.states = cubit.stream; expectLater(states, emits(1)); }\ntest('a', () { check(repository.stream); });"), []);
 
